@@ -23,7 +23,11 @@ const TYPE_ICON: Record<Notification["type"], string> = {
 
 const EMPTY_COUNTS: NotificationCounts = { unread: 0, total: 0 };
 
-export default function NotificationBell() {
+interface Props {
+  onOpenNotification?: (n: Notification) => void | Promise<void>;
+}
+
+export default function NotificationBell({ onOpenNotification }: Props) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<Notification[]>([]);
   const [counts, setCounts] = useState<NotificationCounts>(EMPTY_COUNTS);
@@ -59,6 +63,22 @@ export default function NotificationBell() {
       await markNotificationRead(n.id);
       setItems((prev) => prev.map((x) => (x.id === n.id ? { ...x, read: true } : x)));
       setCounts((c) => ({ ...c, unread: Math.max(0, c.unread - 1) }));
+    }
+  };
+
+  const openNotification = async (n: Notification) => {
+    await markRead(n);
+    const sid = n.meta?.session_id ?? null;
+    const canOpen =
+      !!onOpenNotification &&
+      (Boolean(sid) ||
+        (n.type === "hang_cho_moi" && !!n.ref_id) ||
+        n.type === "danh_gia_moi" ||
+        n.type === "tai_lieu_duyet" ||
+        n.type === "tra_loi_duyet");
+    if (canOpen && onOpenNotification) {
+      setOpen(false);
+      await onOpenNotification(n);
     }
   };
 
@@ -113,7 +133,7 @@ export default function NotificationBell() {
             {items.map((n) => (
               <button
                 key={n.id}
-                onClick={() => void markRead(n)}
+                onClick={() => void openNotification(n)}
                 className={`block w-full border-b border-border/60 px-3 py-2.5 text-left transition hover:bg-accent/60 focus-visible:ring-3 ${
                   n.read ? "" : "bg-brand-soft/40"
                 }`}
@@ -126,6 +146,19 @@ export default function NotificationBell() {
                 {n.body && (
                   <span className="mt-1 block whitespace-pre-wrap text-[11px] leading-relaxed text-muted-foreground">
                     {n.body.length > 320 ? `${n.body.slice(0, 320)}…` : n.body}
+                  </span>
+                )}
+                {(n.meta?.session_id ||
+                  (n.type === "hang_cho_moi" && n.ref_id) ||
+                  n.type === "danh_gia_moi" ||
+                  n.type === "tai_lieu_duyet" ||
+                  n.type === "tra_loi_duyet") && (
+                  <span className="mt-1 block text-[10px] text-brand">
+                    {n.type === "hang_cho_moi"
+                      ? "Mở hàng chờ →"
+                      : n.type === "danh_gia_moi" || n.type === "tai_lieu_duyet" || n.type === "tra_loi_duyet"
+                        ? "Mở tri thức →"
+                        : "Mở đoạn chat →"}
                   </span>
                 )}
                 <span className="mt-1 block text-[10px] text-muted-foreground/60">

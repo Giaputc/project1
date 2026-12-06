@@ -7,16 +7,23 @@ import { useCallback, useEffect, useState } from "react";
 import {
   decideAnswer,
   feedbackToReview,
+  getKnowledge,
+  listDepartments,
   listFeedbackItems,
   listKnowledge,
   listReviews,
+  listTags,
   proposeDoc,
   reloadCorpus,
   reviewAnswer,
   reviewDoc,
+  updateDoc,
+  type Department,
   type FeedbackItem,
   type KnowledgeEntry,
   type ReviewItem,
+  type TagOption,
+  type TagProposal,
 } from "@/lib/api";
 
 interface Props {
@@ -55,6 +62,10 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [depFilter, setDepFilter] = useState<string>("");
+  const [tagOptions, setTagOptions] = useState<TagOption[]>([]);
+  const [tagProposals, setTagProposals] = useState<TagProposal[]>([]);
 
   // form đề xuất
   const [title, setTitle] = useState("");
@@ -62,15 +73,28 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
   const [tag, setTag] = useState("");
   const [source, setSource] = useState("");
 
+  // sửa tài liệu đề xuất (cán bộ/admin sửa, chỉ admin duyệt)
+  const [editDocId, setEditDocId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editText, setEditText] = useState("");
+  const [editTag, setEditTag] = useState("");
+  const [editSource, setEditSource] = useState("");
+
   // form rà soát đáp án
   const [editing, setEditing] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [edited, setEdited] = useState("");
 
+  // sửa tri thức nguồn được AI trích dẫn
+  const [editingSource, setEditingSource] = useState<{ reviewId: string; sourceId: string; knowledgeId: string } | null>(null);
+  const [sourceTitle, setSourceTitle] = useState("");
+  const [sourceText, setSourceText] = useState("");
+  const [sourceTag, setSourceTag] = useState("");
+
   const load = useCallback(async () => {
     setLoading(true);
     const [d, r, allR, fb] = await Promise.all([
-      listKnowledge(docStatus),
+      listKnowledge(docStatus, depFilter || undefined),
       listReviews(rvStatus),
       listReviews(),
       listFeedbackItems(),
@@ -83,7 +107,19 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
     ));
     setCounts({ ...d.counts, ...r.counts });
     setLoading(false);
-  }, [docStatus, rvStatus]);
+  }, [docStatus, rvStatus, depFilter]);
+
+  useEffect(() => {
+    void (async () => { setDepartments(await listDepartments()); })();
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      const r = await listTags(depFilter || undefined);
+      setTagOptions(r.tags);
+      setTagProposals(r.proposals);
+    })();
+  }, [depFilter]);
 
   useEffect(() => {
     const t = setTimeout(() => void load(), 0);
@@ -98,13 +134,60 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const sourceKnowledgeId = (sourceId?: string | null) => {
+    const id = (sourceId || "").trim();
+    return id.startsWith("TL-") ? id.slice(3) : null;
+  };
+
+  const openSourceEdit = async (reviewId: string, sourceId: string) => {
+    const knowledgeId = sourceKnowledgeId(sourceId);
+    if (!knowledgeId) return;
+    setBusy(true); setMsg(null);
+    const item = await getKnowledge(knowledgeId);
+    setBusy(false);
+    if (!item) { setMsg({ text: "Không tải được tri thức nguồn để sửa.", ok: false }); return; }
+    setEditingSource({ reviewId, sourceId, knowledgeId });
+    setSourceTitle(item.title || "");
+    setSourceText(item.text || "");
+    setSourceTag(item.tag || "");
+  };
+
+  const saveSourceEdit = async () => {
+    if (!editingSource || busy) return;
+    if (!sourceTitle.trim() || !sourceText.trim() || !sourceTag.trim()) {
+      setMsg({ text: "Tiêu đề, nội dung và hashtag tri thức là bắt buộc.", ok: false });
+      return;
+    }
+    setBusy(true); setMsg(null);
+    const r = await updateDoc(editingSource.knowledgeId, {
+      title: sourceTitle.trim(),
+      text: sourceText.trim(),
+      tag: sourceTag.trim(),
+    });
+    setBusy(false);
+    if (!r.ok) { setMsg({ text: r.error ?? "Không sửa được tri thức nguồn", ok: false }); return; }
+    setMsg({ text: "✓ Đã lưu tri thức nguồn. Admin cần duyệt/nạp lại nếu muốn áp dụng ngay.", ok: true });
+    setEditingSource(null);
+    void load();
+  };
+
+  const prefillDocFromSource = (s: { heading?: string; text?: string; tag_primary?: string | null; id?: string }) => {
+    setTab("tai_lieu");
+    setDocStatus("de_xuat");
+    setTitle((s.heading || "Bổ sung tri thức từ nguồn AI trích").slice(0, 200));
+    setText((s.text || "").slice(0, 8000));
+    setTag((s.tag_primary || "").trim());
+    setSource(`Trích từ nguồn ${s.id || ""}`.trim());
+    setMsg({ text: "Đã điền sẵn nội dung nguồn vào form đề xuất. Hãy chỉnh sửa rồi bấm Gửi đề xuất.", ok: true });
+  };
+
   const submitDoc = async () => {
-    if (!title.trim() || !text.trim() || busy) return;
+    if (!title.trim() || !text.trim() || !tag.trim() || busy) return;
     setBusy(true);
     setMsg(null);
     const r = await proposeDoc({
       title: title.trim(), text: text.trim(),
-      tag: tag.trim() || null, source: source.trim() || null,
+      tag: tag.trim(), source: source.trim() || null,
     });
     setBusy(false);
     if (!r.ok) {
@@ -114,6 +197,35 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
     setTitle(""); setText(""); setTag(""); setSource("");
     setMsg({ text: "Đã gửi đề xuất — chờ quản trị viên phê duyệt.", ok: true });
     setDocStatus("de_xuat");
+    void load();
+  };
+
+  const startEditDoc = (d: KnowledgeEntry) => {
+    setEditDocId(d.id);
+    setEditTitle(d.title);
+    setEditText(d.text);
+    setEditTag(d.tag ?? "");
+    setEditSource(d.source ?? "");
+    setMsg(null);
+  };
+
+  const saveDocEdit = async (id: string) => {
+    if (busy) return;
+    setBusy(true);
+    setMsg(null);
+    const r = await updateDoc(id, {
+      title: editTitle,
+      text: editText,
+      tag: editTag || null,
+      source: editSource || null,
+    });
+    setBusy(false);
+    if (!r.ok) {
+      setMsg({ text: r.error ?? "Không sửa được tài liệu", ok: false });
+      return;
+    }
+    setEditDocId(null);
+    setMsg({ text: "Đã cập nhật tài liệu đề xuất.", ok: true });
     void load();
   };
 
@@ -181,9 +293,13 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
       setMsg({ text: r.error ?? "Không phê duyệt được", ok: false });
       return;
     }
-    setMsg({ text: action === "duyet"
-      ? "Đã phê duyệt — đáp án vào cơ sở tri thức ✓"
-      : "Đã từ chối đáp án.", ok: true });
+    if (action === "duyet" && r.reload && !r.reload.loaded) {
+      setMsg({ text: `Đã duyệt nhưng nạp tri thức lỗi: ${r.reload.error ?? "?"}. Bấm "↻ Nạp lại corpus" sau khi sửa.`, ok: false });
+    } else {
+      setMsg({ text: action === "duyet"
+        ? "Đã phê duyệt và nạp vào cơ sở tri thức ✓"
+        : "Đã từ chối đáp án.", ok: true });
+    }
     void load();
   };
 
@@ -234,10 +350,12 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
               {label}
             </button>
           ))}
-          <button onClick={() => void doReload()} disabled={busy}
-            className="ml-auto h-7 rounded-control border border-border px-2.5 text-[11px] text-muted-foreground hover:text-foreground focus-visible:ring-3 disabled:opacity-40">
-            ↻ Nạp lại corpus
-          </button>
+          {admin && (
+            <button onClick={() => void doReload()} disabled={busy}
+              className="ml-auto h-7 rounded-control border border-border px-2.5 text-[11px] text-muted-foreground hover:text-foreground focus-visible:ring-3 disabled:opacity-40">
+              ↻ Nạp lại corpus
+            </button>
+          )}
         </div>
 
         {msg && (
@@ -322,18 +440,40 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
                 <textarea value={text} onChange={(e) => setText(e.target.value)}
                   placeholder="Nội dung tài liệu (sẽ được embed để AI truy xuất)" rows={4}
                   className={`${INPUT} resize-none`} maxLength={8000} />
-                <div className="flex gap-2">
-                  <input value={tag} onChange={(e) => setTag(e.target.value)}
-                    placeholder="Chủ đề (tag, không bắt buộc)" className={INPUT} maxLength={64} />
-                  <input value={source} onChange={(e) => setSource(e.target.value)}
-                    placeholder="Nguồn (link/tài liệu gốc)" className={INPUT} maxLength={300} />
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">Hashtag <span className="text-destructive">*</span></label>
+                    <input value={tag} onChange={(e) => setTag(e.target.value)}
+                      placeholder="Chọn có sẵn hoặc nhập hashtag mới" className={INPUT} maxLength={64}
+                      list="knowledge-tag-options" required />
+                    <datalist id="knowledge-tag-options">
+                      {tagOptions.map((t) => (
+                        <option key={t.id} value={t.id}>{t.hashtag || `#${t.id}`}{t.description ? ` — ${t.description}` : ""}</option>
+                      ))}
+                      {tagProposals.filter((p) => p.status === "cho_duyet").map((p) => (
+                        <option key={`p-${p.id}`} value={p.tag_id}>{p.hashtag} (chờ duyệt)</option>
+                      ))}
+                    </datalist>
+                    <p className="mt-1 text-[10px] text-muted-foreground">
+                      Hashtag mới sẽ chờ admin duyệt.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">Nguồn tài liệu (link)</label>
+                    <input value={source} onChange={(e) => setSource(e.target.value)}
+                      placeholder="https://... hoặc tên tài liệu" className={INPUT} maxLength={300} />
+                    <p className="mt-1 text-[10px] text-muted-foreground">
+                      Link/tài liệu đi kèm chunk để hiển thị khi trả lời.
+                    </p>
+                  </div>
                 </div>
-                <button type="submit" disabled={busy || !title.trim() || !text.trim()}
+                <button type="submit" disabled={busy || !title.trim() || !text.trim() || !tag.trim()}
                   className="h-8 rounded-control bg-brand px-4 text-xs font-medium text-brand-foreground hover:opacity-90 focus-visible:ring-3 disabled:opacity-40">
                   {busy ? "Đang gửi..." : "Gửi đề xuất →"}
                 </button>
               </form>
 
+              <div className="flex flex-wrap items-center gap-2">
               <div className="flex gap-1" role="tablist" aria-label="Trạng thái tài liệu">
                 {(["de_xuat", "da_duyet", "tu_choi"] as const).map((s) => (
                   <button key={s} onClick={() => setDocStatus(s)}
@@ -344,6 +484,18 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
                     {DOC_STATUS[s]} · {counts[s] ?? 0}
                   </button>
                 ))}
+              </div>
+              <select
+                value={depFilter}
+                onChange={(e) => setDepFilter(e.target.value)}
+                className="ml-auto h-8 rounded-control border border-input bg-background px-2 text-[11px] outline-none focus-visible:ring-3"
+                aria-label="Lọc theo phòng ban"
+              >
+                <option value="">Tất cả phòng ban</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>{d.name}</option>
+                ))}
+              </select>
               </div>
 
               {docs.length === 0 && (
@@ -363,31 +515,76 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
                             : "border-warning-border bg-warning-soft text-warning"
                       }`}>{DOC_STATUS[d.status]}</span>
                       {d.tag && <span className="font-mono">#{d.tag}</span>}
+                      {d.phong_ban && <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px]">{d.phong_ban}</span>}
                       <span className="ml-auto">{d.created_at.replace("T", " ").slice(0, 16)}</span>
                     </div>
-                    <p className="mt-1.5 text-sm font-medium">{d.title}</p>
-                    <details className="mt-1 text-xs text-muted-foreground">
-                      <summary className="cursor-pointer">Xem nội dung</summary>
-                      <p className="mt-1.5 whitespace-pre-wrap border-l-2 border-border pl-2 leading-relaxed">
-                        {d.text}
-                      </p>
-                    </details>
-                    <p className="mt-1 text-[11px] text-muted-foreground/70">
-                      Đề xuất: {d.proposed_display ?? d.proposed_by ?? "—"}
-                      {d.source ? ` · Nguồn: ${d.source}` : ""}
-                    </p>
-                    {admin && d.status === "de_xuat" && (
+
+                    {editDocId === d.id ? (
+                      <div className="mt-2 space-y-2">
+                        <input value={editTitle} onChange={(e) => setEditTitle(e.target.value)}
+                          placeholder="Tiêu đề tài liệu" className={INPUT} maxLength={200} />
+                        <textarea value={editText} onChange={(e) => setEditText(e.target.value)}
+                          placeholder="Nội dung tài liệu" rows={4}
+                          className={`${INPUT} resize-none`} maxLength={8000} />
+                        <div className="flex gap-2">
+                          <input value={editTag} onChange={(e) => setEditTag(e.target.value)}
+                            placeholder="Chủ đề (tag)" className={INPUT} maxLength={64} />
+                          <input value={editSource} onChange={(e) => setEditSource(e.target.value)}
+                            placeholder="Nguồn" className={INPUT} maxLength={300} />
+                        </div>
+                        <div className="flex gap-2">
+                          <button disabled={busy || !editTitle.trim() || !editText.trim()}
+                            onClick={() => void saveDocEdit(d.id)}
+                            className={`${BTN} border-brand-border text-brand hover:bg-brand-soft`}>
+                            Lưu sửa
+                          </button>
+                          <button disabled={busy} onClick={() => setEditDocId(null)}
+                            className={`${BTN} border-border text-muted-foreground hover:bg-accent`}>
+                            Huỷ
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <p className="mt-1.5 text-sm font-medium">{d.title}</p>
+                        <details className="mt-1 text-xs text-muted-foreground">
+                          <summary className="cursor-pointer">Xem nội dung</summary>
+                          <p className="mt-1.5 whitespace-pre-wrap border-l-2 border-border pl-2 leading-relaxed">
+                            {d.text}
+                          </p>
+                        </details>
+                        <p className="mt-1 text-[11px] text-muted-foreground/70">
+                          Đề xuất: {d.proposed_display ?? d.proposed_by ?? "—"}
+                          {d.source ? ` · Nguồn: ${d.source}` : ""}
+                          {d.updated_at ? ` · Đã sửa: ${String(d.updated_at).replace("T", " ").slice(0, 16)}` : ""}
+                        </p>
+                      </>
+                    )}
+
+                    {(d.status === "de_xuat" || d.status === "da_duyet") && editDocId !== d.id && (
                       <div className="mt-2 flex gap-2">
-                        <button disabled={busy} onClick={() => void doDocReview(d.id, "duyet")}
-                          className={`${BTN} border-brand-border text-brand hover:bg-brand-soft`}>
-                          ✓ Duyệt & nạp vào tri thức
+                        <button disabled={busy} onClick={() => startEditDoc(d)}
+                          className={`${BTN} border-border text-muted-foreground hover:bg-accent`}>
+                          Sửa
                         </button>
-                        <button disabled={busy} onClick={() => void doDocReview(d.id, "tu_choi")}
-                          className={`${BTN} border-border text-muted-foreground hover:text-destructive`}>
-                          Từ chối
-                        </button>
+                        {admin && d.status === "de_xuat" && (
+                          <>
+                            <button disabled={busy} onClick={() => void doDocReview(d.id, "duyet")}
+                              className={`${BTN} border-brand-border text-brand hover:bg-brand-soft`}>
+                              ✓ Duyệt & nạp vào tri thức
+                            </button>
+                            <button disabled={busy} onClick={() => void doDocReview(d.id, "tu_choi")}
+                              className={`${BTN} border-border text-muted-foreground hover:text-destructive`}>
+                              Từ chối
+                            </button>
+                          </>
+                        )}
+                        {admin && d.status === "da_duyet" && (
+                          <span className="self-center text-[11px] text-muted-foreground">Đã duyệt. Sau khi sửa, bấm “Nạp tri thức vào corpus”.</span>
+                        )}
                       </div>
                     )}
+
                     {d.review_note && (
                       <p className="mt-1 text-[11px] text-muted-foreground">Ghi chú: {d.review_note}</p>
                     )}
@@ -398,7 +595,7 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
           ) : (
             <div className="space-y-3">
               <div className="flex flex-wrap gap-1" role="tablist" aria-label="Trạng thái rà soát">
-                {(["cho_rasoat", "da_rasoat", "da_duyet", "khong_huu_ich"] as const).map((s) => (
+                {(["cho_rasoat", "da_rasoat", "da_duyet", "khong_huu_ich", "tu_choi"] as const).map((s) => (
                   <button key={s} onClick={() => setRvStatus(s)} role="tab"
                     aria-selected={rvStatus === s}
                     className={`rounded-control px-2.5 py-1 text-[11px] transition focus-visible:ring-3 ${
@@ -463,13 +660,73 @@ export default function KnowledgePanel({ admin, onClose }: Props) {
                       </p>
                     )}
 
+                    {Array.isArray(r.sources) && r.sources.length > 0 && (
+                      <details className="mt-2 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Nguồn AI đã trích ({r.sources.length}) — có thể sửa cơ sở tri thức</summary>
+                        <div className="mt-2 space-y-2">
+                          {r.sources.map((s, idx) => {
+                            const kid = sourceKnowledgeId(s.id);
+                            const isEditing = editingSource?.reviewId === r.id && editingSource?.sourceId === (s.id || String(idx));
+                            return (
+                              <div key={`${r.id}-${s.id || idx}`} className="rounded-control border border-border bg-card px-2.5 py-2">
+                                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                  <span className="font-medium text-foreground">{s.heading || s.id || `Nguồn ${idx + 1}`}</span>
+                                  {s.tag_primary && <span className="font-mono text-muted-foreground">#{s.tag_primary}</span>}
+                                  {kid && <span className="rounded-full border border-brand-border bg-brand-soft px-2 py-0.5 text-[10px] text-brand">Tri thức</span>}
+                                </div>
+                                {s.text && <p className="mt-1 whitespace-pre-wrap leading-relaxed">{s.text.slice(0, 500)}{s.text.length > 500 ? "…" : ""}</p>}
+                                {kid && !isEditing && (
+                                  <button disabled={busy} onClick={() => void openSourceEdit(r.id, s.id || "")}
+                                    className={`${BTN} mt-2 border-border text-muted-foreground hover:bg-accent`}>
+                                    Sửa tri thức nguồn
+                                  </button>
+                                )}
+                                {kid && isEditing && (
+                                  <div className="mt-2 space-y-2">
+                                    <input value={sourceTitle} onChange={(e) => setSourceTitle(e.target.value)}
+                                      placeholder="Tiêu đề tri thức" className={INPUT} maxLength={200} />
+                                    <textarea value={sourceText} onChange={(e) => setSourceText(e.target.value)}
+                                      rows={4} placeholder="Nội dung tri thức" className={`${INPUT} resize-none`} maxLength={8000} />
+                                    <input value={sourceTag} onChange={(e) => setSourceTag(e.target.value)}
+                                      placeholder="Hashtag" className={INPUT} maxLength={64} />
+                                    <p className="text-[11px] text-muted-foreground">Lưu sửa tri thức. Nếu tri thức đã duyệt, admin cần nạp lại corpus để AI dùng nội dung mới.</p>
+                                    <div className="flex gap-2">
+                                      <button disabled={busy} onClick={() => void saveSourceEdit()}
+                                        className={`${BTN} border-brand-border text-brand hover:bg-brand-soft`}>Lưu tri thức</button>
+                                      <button disabled={busy} onClick={() => setEditingSource(null)}
+                                        className={`${BTN} border-border text-muted-foreground hover:bg-accent`}>Huỷ</button>
+                                    </div>
+                                  </div>
+                                )}
+                                {!kid && (
+                                  <div className="mt-2 space-y-1">
+                                    <p className="text-[11px] text-muted-foreground/80">Nguồn này thuộc corpus sổ tay gốc (sinh từ PDF), nên không sửa trực tiếp trong file gốc tại đây.</p>
+                                    <button disabled={busy} onClick={() => prefillDocFromSource(s)}
+                                      className={`${BTN} border-brand-border text-brand hover:bg-brand-soft`}>
+                                      Tạo đề xuất tri thức từ nguồn này
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    )}
+
                     {r.status === "cho_rasoat" && (
                       editing === r.id ? (
                         <div className="mt-2 space-y-2">
-                          <textarea value={edited} onChange={(e) => setEdited(e.target.value)}
-                            rows={3} placeholder="Sửa đáp án nếu cần..." className={`${INPUT} resize-none`} />
-                          <input value={note} onChange={(e) => setNote(e.target.value)}
-                            placeholder="Ghi chú đánh giá của cán bộ" className={INPUT} />
+                          <label className="block text-[11px] text-muted-foreground">
+                            Sửa đáp án trước khi gửi admin (nếu cần)
+                            <textarea value={edited} onChange={(e) => setEdited(e.target.value)}
+                              rows={4} placeholder="Sửa đáp án nếu cần..." className={`${INPUT} mt-1 resize-none`} />
+                          </label>
+                          <label className="block text-[11px] text-muted-foreground">
+                            Ghi chú đánh giá
+                            <input value={note} onChange={(e) => setNote(e.target.value)}
+                              placeholder="Ghi chú đánh giá của cán bộ" className={INPUT} />
+                          </label>
                           <div className="flex flex-wrap gap-2">
                             <button onClick={() => void doReview(r.id, true)} disabled={busy}
                               className="h-8 rounded-control bg-brand px-3 text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40">

@@ -9,39 +9,15 @@ Mỗi bản ghi:
 
 from __future__ import annotations
 
-import json
-import threading
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
-from rag_api.store import DATA_DIR  # packages/backend/core — dùng chung
+from rag_api.store import JsonlStore, DATA_DIR, now
 
-FEEDBACK_FILE = DATA_DIR / "danh_gia.json"
-
-_lock = threading.Lock()
+STORE = JsonlStore(DATA_DIR / "danh_gia.json")
 
 VALID_VOTES = {"up", "down"}
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _read_all() -> list[dict]:
-    if not FEEDBACK_FILE.exists():
-        return []
-    out: list[dict] = []
-    for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue  # bỏ dòng hỏng
-    return out
 
 
 def add_feedback(
@@ -79,26 +55,18 @@ def add_feedback(
         "role": role,
         "user": user,
         "display": display or user,
-        "created_at": _now(),
+        "created_at": now(),
     }
-
-    with _lock:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with FEEDBACK_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-    return rec
+    return STORE.append(rec)
 
 
 def list_feedback(limit: int = 200) -> list[dict]:
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     return rows[-limit:][::-1]  # mới nhất trước
 
 
 def stats() -> dict[str, Any]:
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
 
     n = len(rows)
     if n == 0:

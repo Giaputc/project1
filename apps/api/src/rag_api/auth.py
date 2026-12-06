@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Header, HTTPException
 
 USERS_FILE = Path(__file__).resolve().parent / "users.json"
 TOKEN_TTL_S = 24 * 3600
@@ -150,14 +150,21 @@ def public_roles() -> list[dict]:
 def list_users() -> list[dict]:
     """Danh sách người dùng — không trả salt/hash mật khẩu."""
     return [
-        {"username": u.get("username"), "display": u.get("display") or u.get("username"),
-         "role": u.get("role", "sinh_vien")}
+        {
+            "username": u.get("username"),
+            "display": u.get("display") or u.get("username"),
+            "role": u.get("role", "sinh_vien"),
+            "phong_ban_id": u.get("phong_ban_id"),
+            "phong_ban": u.get("phong_ban"),
+        }
         for u in _load_users()
     ]
 
 
 def add_user(username: str, password: str, role: str,
-             display: Optional[str] = None) -> dict:
+             display: Optional[str] = None,
+             phong_ban_id: Optional[str] = None,
+             phong_ban: Optional[str] = None) -> dict:
     name = (username or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,50}", name):
         raise ValueError("Tài khoản: 3-50 ký tự, chữ/số/_/./-")
@@ -165,6 +172,11 @@ def add_user(username: str, password: str, role: str,
         raise ValueError("Mật khẩu tối thiểu 6 ký tự")
     if role not in ROLES or role == "guest":
         raise ValueError("Vai trò không hợp lệ")
+    dep_id = (phong_ban_id or "").strip() or None
+    dep_name = (phong_ban or "").strip() or None
+    if role != "can_bo":
+        dep_id = None
+        dep_name = None
     with _USERS_LOCK:
         users = _load_users()
         if any(u.get("username") == name for u in users):
@@ -174,15 +186,17 @@ def add_user(username: str, password: str, role: str,
             "username": name, "salt": salt,
             "password_hash": _hash(password, salt),
             "role": role, "display": (display or name).strip()[:80],
+            "phong_ban_id": dep_id,
+            "phong_ban": dep_name,
         })
         _save_users(users)
     return {"username": name, "display": (display or name).strip()[:80],
-            "role": role}
+            "role": role, "phong_ban_id": dep_id, "phong_ban": dep_name}
 
 
 def update_user(username: str, patch: dict, current: Optional[str] = None) -> dict:
-    """Sửa display/role/mật khẩu. Không cho hạ quyền admin cuối cùng."""
-    if not any(k in patch for k in ("display", "role", "password")):
+    """Sửa display/role/mật khẩu/phòng ban. Không cho hạ quyền admin cuối cùng."""
+    if not any(k in patch for k in ("display", "role", "password", "phong_ban_id", "phong_ban")):
         raise ValueError("Không có gì để cập nhật")
     role = patch.get("role")
     if role is not None and (role not in ROLES or role == "guest"):
@@ -203,6 +217,14 @@ def update_user(username: str, patch: dict, current: Optional[str] = None) -> di
             hit["display"] = str(patch["display"]).strip()[:80] or hit["username"]
         if role is not None:
             hit["role"] = role
+        if "phong_ban_id" in patch:
+            hit["phong_ban_id"] = (patch.get("phong_ban_id") or "").strip() or None
+        if "phong_ban" in patch:
+            hit["phong_ban"] = (patch.get("phong_ban") or "").strip() or None
+        # chỉ cán bộ mới gắn phòng ban
+        if (hit.get("role") or role) != "can_bo":
+            hit["phong_ban_id"] = None
+            hit["phong_ban"] = None
         if password is not None:
             salt = secrets.token_hex(8)
             hit["salt"] = salt
@@ -212,8 +234,13 @@ def update_user(username: str, patch: dict, current: Optional[str] = None) -> di
     for tok, s in list(_SESSIONS.items()):
         if s.get("username") == username:
             _SESSIONS.pop(tok, None)
-    return {"username": username, "display": hit.get("display"),
-            "role": hit.get("role")}
+    return {
+        "username": username,
+        "display": hit.get("display"),
+        "role": hit.get("role"),
+        "phong_ban_id": hit.get("phong_ban_id"),
+        "phong_ban": hit.get("phong_ban"),
+    }
 
 
 def delete_user(username: str, current: Optional[str] = None) -> bool:
@@ -238,10 +265,14 @@ def delete_user(username: str, current: Optional[str] = None) -> bool:
 # ---------------------------------------------------------------
 # Token lifecycle
 # ---------------------------------------------------------------
-def _issue(username: str, role: str, display: str) -> str:
+def _issue(username: str, role: str, display: str,
+          phong_ban_id: Optional[str] = None, phong_ban: Optional[str] = None) -> str:
     tok = secrets.token_urlsafe(32)
-    _SESSIONS[tok] = {"role": role, "username": username,
-                      "display": display, "exp": time.time() + TOKEN_TTL_S}
+    _SESSIONS[tok] = {
+        "role": role, "username": username, "display": display,
+        "phong_ban_id": phong_ban_id, "phong_ban": phong_ban,
+        "exp": time.time() + TOKEN_TTL_S,
+    }
     return tok
 
 
@@ -250,9 +281,14 @@ def login(username: str, password: str) -> Optional[dict]:
     for u in _load_users():
         if u["username"] == username and \
                 _hash(password, u["salt"]) == u["password_hash"]:
-            tok = _issue(username, u["role"], u.get("display", username))
-            return {"token": tok, "username": username, "role": u["role"],
-                    "display": u.get("display", username)}
+            tok = _issue(username, u["role"], u.get("display", username),
+                         u.get("phong_ban_id"), u.get("phong_ban"))
+            return {
+                "token": tok, "username": username, "role": u["role"],
+                "display": u.get("display", username),
+                "phong_ban_id": u.get("phong_ban_id"),
+                "phong_ban": u.get("phong_ban"),
+            }
     return None
 
 

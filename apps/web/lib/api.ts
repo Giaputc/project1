@@ -28,6 +28,8 @@ export interface Source {
   heading: string;
   rrf: number;
   text: string;
+  source_link?: string | null;
+  source_kind?: string | null;
 }
 
 export interface MetaEvent {
@@ -206,6 +208,7 @@ export interface AdminChunk {
   tags_rule: string[];
   tags_manual: boolean;
   text_preview: string;
+  text?: string;
 }
 
 interface AdminResponse {
@@ -285,6 +288,14 @@ export async function adminResetChunkTags(
   chunkId: string,
 ): Promise<{ ok: boolean; error?: string }> {
   return adminFetch(`/api/admin/chunks/${chunkId}/tags`, { method: "DELETE" });
+}
+
+export async function adminDeleteChunk(chunkId: string): Promise<{ ok: boolean; error?: string }> {
+  return adminFetch(`/api/admin/chunks/${encodeURIComponent(chunkId)}`, { method: "DELETE" });
+}
+
+export async function adminUpdateChunkText(chunkId: string, text: string): Promise<{ ok: boolean; error?: string }> {
+  return adminFetch(`/api/admin/chunks/${encodeURIComponent(chunkId)}/text`, { method: "PUT", body: JSON.stringify({ text }) });
 }
 
 /** Chạy rebuild.py từ .md (chunk → tag → embed → reload) — admin */
@@ -535,6 +546,8 @@ export interface HangChoItem {
   tag: string | null;
   reason: string | null;
   ai_answer: string | null;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
   status: "cho_xu_ly" | "da_tra_loi";
   reply: string | null;
   replied_by: string | null;
@@ -551,9 +564,12 @@ export interface HangChoCounts {
 export async function addHangCho(body: {
   question: string;
   answer_id?: string | null;
+  session_id?: string | null;
   tag?: string | null;
   reason?: string | null;
   ai_answer?: string | null;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
 }): Promise<{ ok: boolean; error?: string; item?: HangChoItem }> {
   try {
     const r = await fetch(`${API_URL}/api/hangcho`, {
@@ -614,11 +630,17 @@ export async function* askStream(
   params: RParams,
   signal?: AbortSignal,
   forceTag?: string | null,
+  sessionId?: string | null,
 ): AsyncGenerator<StreamEvent> {
   const r = await fetch(`${API_URL}/api/ask/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ question, params, force_tag: forceTag ?? null }),
+    body: JSON.stringify({
+      question,
+      params,
+      force_tag: forceTag ?? null,
+      session_id: sessionId ?? null,
+    }),
     signal,
   });
   if (!r.ok || !r.body) {
@@ -668,6 +690,12 @@ export interface Notification {
   title: string;
   body: string;
   ref_id: string | null;
+  meta?: {
+    session_id?: string | null;
+    answer_id?: string | null;
+    question?: string | null;
+    hangcho_id?: string | null;
+  } | null;
   read: boolean;
   created_at: string;
 }
@@ -736,9 +764,12 @@ export interface KnowledgeEntry {
   source: string | null;
   proposed_by: string | null;
   proposed_display: string | null;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
   status: "de_xuat" | "da_duyet" | "tu_choi";
   review_note: string | null;
   created_at: string;
+  updated_at?: string | null;
   reviewed_at: string | null;
 }
 
@@ -761,6 +792,8 @@ export async function proposeDoc(body: {
   text: string;
   tag?: string | null;
   source?: string | null;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
 }): Promise<KnowledgeResult> {
   try {
     return await authedFetch("/api/knowledge", {
@@ -772,18 +805,53 @@ export async function proposeDoc(body: {
   }
 }
 
-export async function listKnowledge(status?: string): Promise<{
+export async function listKnowledge(status?: string, phong_ban_id?: string, tag?: string): Promise<{
   items: KnowledgeEntry[];
   counts: KnowledgeCounts;
 }> {
   try {
-    const qs = status ? `?status=${status}` : "";
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (phong_ban_id) params.set("phong_ban_id", phong_ban_id);
+    if (tag) params.set("tag", tag);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     const r = await authedFetch<{ items: KnowledgeEntry[]; counts: KnowledgeCounts }>(
       `/api/knowledge${qs}`,
     );
     return { items: r.items ?? [], counts: r.counts ?? { de_xuat: 0, da_duyet: 0, tu_choi: 0, tong: 0 } };
   } catch {
     return { items: [], counts: { de_xuat: 0, da_duyet: 0, tu_choi: 0, tong: 0 } };
+  }
+}
+
+export async function getKnowledge(id: string): Promise<KnowledgeEntry | null> {
+  try {
+    const r = await authedFetch<{ ok: boolean; item?: KnowledgeEntry }>(`/api/knowledge/${encodeURIComponent(id)}`);
+    return r.item ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateDoc(
+  id: string,
+  body: { title?: string; text?: string; tag?: string | null; source?: string | null },
+): Promise<KnowledgeResult> {
+  try {
+    return await authedFetch(`/api/knowledge/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function deleteDoc(id: string): Promise<{ ok: boolean; error?: string; reloaded?: boolean; reload_error?: string | null }> {
+  try {
+    return await authedFetch(`/api/knowledge/${id}`, { method: "DELETE" });
+  } catch (e) {
+    return { ok: false, error: String(e) };
   }
 }
 
@@ -805,6 +873,16 @@ export async function reviewDoc(
 // ===============================================================
 // RÀ SOÁT CÂU TRẢ LỜI (D4 → tri thức)
 // ===============================================================
+export interface ReviewSource {
+  rank?: number;
+  id?: string;
+  heading?: string;
+  text?: string;
+  tag_primary?: string | null;
+  page_start?: number;
+  page_end?: number;
+}
+
 export interface ReviewItem {
   id: string;
   answer_id: string | null;
@@ -813,6 +891,9 @@ export interface ReviewItem {
   answer: string;
   final_answer: string | null;
   tag: string | null;
+  phong_ban?: string | null;
+  phong_ban_id?: string | null;
+  sources?: ReviewSource[];
   status: "cho_rasoat" | "da_rasoat" | "da_duyet" | "tu_choi" | "khong_huu_ich";
   /** Đánh giá của sinh viên — để cán bộ quyết định có trình admin */
   so_sao?: number | null;
@@ -892,6 +973,8 @@ export interface AdminUser {
   username: string;
   display: string;
   role: "admin" | "can_bo" | "sinh_vien";
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
 }
 
 export interface RoleOption {
@@ -949,6 +1032,8 @@ export async function adminAddUser(body: {
   password: string;
   role: AdminUser["role"];
   display?: string;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
 }): Promise<{ ok: boolean; error?: string }> {
   try {
     return await authedFetch("/api/admin/users", { method: "POST", body: JSON.stringify(body) });
@@ -959,7 +1044,7 @@ export async function adminAddUser(body: {
 
 export async function adminUpdateUser(
   username: string,
-  patch: { display?: string; role?: AdminUser["role"]; password?: string },
+  patch: { display?: string; role?: AdminUser["role"]; password?: string; phong_ban_id?: string | null; phong_ban?: string | null },
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     return await authedFetch(`/api/admin/users/${encodeURIComponent(username)}`, {
@@ -976,6 +1061,84 @@ export async function adminDeleteUser(username: string): Promise<{ ok: boolean; 
     return await authedFetch(`/api/admin/users/${encodeURIComponent(username)}`, {
       method: "DELETE",
     });
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export interface Department {
+  id: string;
+  name: string;
+  description?: string;
+  created_at?: string | null;
+}
+
+
+export interface TagOption { id: string; hashtag?: string; description?: string; phong_ban?: string | null; }
+export interface TagProposal { id: string; tag_id: string; name: string; hashtag: string; phong_ban_id?: string | null; phong_ban?: string | null; status: "cho_duyet"|"da_duyet"|"tu_choi"; description?: string | null; proposed_by?: string | null; proposed_display?: string | null; created_at: string; }
+export async function listTags(phong_ban_id?: string): Promise<{ tags: TagOption[]; proposals: TagProposal[] }> {
+  try {
+    const qs = phong_ban_id ? `?phong_ban_id=${encodeURIComponent(phong_ban_id)}` : "";
+    const r = await authedFetch<{ tags: TagOption[]; proposals: TagProposal[] }>(`/api/tags${qs}`);
+    return { tags: r.tags ?? [], proposals: r.proposals ?? [] };
+  } catch {
+    return { tags: [], proposals: [] };
+  }
+}
+export async function proposeTag(body: { name: string; description?: string | null; phong_ban_id?: string | null }): Promise<{ ok: boolean; error?: string; item?: TagProposal }> {
+  try { return await authedFetch("/api/tags/propose", { method: "POST", body: JSON.stringify(body) }); }
+  catch (e) { return { ok: false, error: String(e) }; }
+}
+export async function listTagProposals(status?: string): Promise<TagProposal[]> {
+  try {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    const r = await authedFetch<{ items: TagProposal[] }>(`/api/admin/tag-proposals${qs}`);
+    return r.items ?? [];
+  } catch { return []; }
+}
+export async function reviewTagProposal(id: string, action: "duyet"|"tu_choi"): Promise<{ ok: boolean; error?: string }> {
+  try { return await authedFetch(`/api/admin/tag-proposals/${id}/review`, { method: "POST", body: JSON.stringify({ action }) }); }
+  catch (e) { return { ok: false, error: String(e) }; }
+}
+export async function listDepartments(): Promise<Department[]> {
+  try {
+    const r = await fetch(`${API_URL}/api/departments`);
+    const j = await r.json();
+    return j.departments ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function adminListDepartments(): Promise<Department[]> {
+  try {
+    const r = await authedFetch<{ departments: Department[] }>("/api/admin/departments");
+    return r.departments ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function adminSaveDepartment(
+  dep: Partial<Department> & { id?: string },
+): Promise<{ ok: boolean; error?: string; department?: Department }> {
+  try {
+    const isNew = !dep.id;
+    const path = dep.id
+      ? `/api/admin/departments/${encodeURIComponent(dep.id)}`
+      : "/api/admin/departments";
+    return await authedFetch(path, {
+      method: isNew ? "POST" : "PUT",
+      body: JSON.stringify({ name: dep.name, description: dep.description ?? "" }),
+    });
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function adminDeleteDepartment(id: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    return await authedFetch(`/api/admin/departments/${encodeURIComponent(id)}`, { method: "DELETE" });
   } catch (e) {
     return { ok: false, error: String(e) };
   }

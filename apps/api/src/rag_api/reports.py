@@ -34,16 +34,11 @@ def build(days: int = 7) -> dict:
     rsw = reviews.counts()
     users = auth.list_users()
 
-    with notifications.STORE.lock:
-        notif_rows = notifications.STORE.all()
-    with reviews.STORE.lock:
-        review_rows = reviews.STORE.all()
-    with hq._lock:
-        queue_rows = hq._read_all()
-    with hs._lock:
-        hist_rows = hs._read_all()
-    with fb._lock:
-        feed_rows = fb._read_all()
+    notif_rows = notifications.STORE.all()
+    review_rows = reviews.STORE.all()
+    queue_rows = hq.STORE.all()
+    hist_rows = hs.STORE.all()
+    feed_rows = fb.STORE.all()
 
     # ---- hoạt động theo ngày (D1 + D4 + D3) ----
     last = [(datetime.now(timezone.utc) - timedelta(days=i)).strftime("%Y-%m-%d")

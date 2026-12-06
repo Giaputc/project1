@@ -31,20 +31,34 @@ def _new_id() -> str:
 
 
 def enqueue_from_feedback(rec: dict, force: bool = False) -> Optional[dict]:
-    """Đưa đáp án được đánh giá vào hàng rà soát (1 lần / answer_id).
+    """Đưa đáp án được đánh giá vào hàng rà soát (1 lần / feedback).
 
-    Mặc định chỉ lấy vote=up & >=4 sao; `force=True` cho cán bộ tự đưa vào.
+    Mọi feedback đều đi qua cán bộ rồi admin; `force=True` giữ cho tương thích.
     """
-    if not force and (
-        rec.get("vote") != "up" or int(rec.get("so_sao") or 0) < AUTO_THRESHOLD
-    ):
+    # mọi feedback đều được đưa vào hàng rà soát để cán bộ xử lý
+    _ = force, AUTO_THRESHOLD
+    fid = rec.get("id")
+    if fid and STORE.find(lambda r: r.get("feedback_id") == fid):
         return None
+    # tương thích dữ liệu cũ không có feedback_id: tránh trùng theo answer_id
     aid = rec.get("answer_id")
-    if aid and STORE.find(lambda r: r.get("answer_id") == aid):
+    if not fid and aid and STORE.find(lambda r: r.get("answer_id") == aid):
         return None
     text = (rec.get("answer") or rec.get("answer_preview") or "").strip()
     if not text:
         return None
+    phong_ban = rec.get("phong_ban")
+    phong_ban_id = rec.get("phong_ban_id")
+    if not phong_ban and rec.get("tag"):
+        try:
+            from rag_api import catalog as ct
+            t = ct.get_topic(rec.get("tag"))
+            if t:
+                phong_ban = t.get("phong_ban")
+        except Exception:
+            pass
+    if not phong_ban:
+        phong_ban = "Phòng Công tác sinh viên"
     return STORE.append({
         "id": _new_id(),
         "answer_id": aid,
@@ -59,6 +73,8 @@ def enqueue_from_feedback(rec: dict, force: bool = False) -> Optional[dict]:
         "answer": text[:8000],
         "final_answer": None,
         "tag": rec.get("tag"),
+        "phong_ban_id": phong_ban_id,
+        "phong_ban": phong_ban,
         "sources": rec.get("sources") or [],
         "status": "cho_rasoat",
         "note": None,
@@ -71,11 +87,22 @@ def enqueue_from_feedback(rec: dict, force: bool = False) -> Optional[dict]:
 
 
 def add_manual(*, question: str, answer: str, tag: Optional[str] = None,
-               user: Optional[str] = None) -> dict:
+               user: Optional[str] = None, phong_ban_id: Optional[str] = None,
+               phong_ban: Optional[str] = None) -> dict:
     """Cán bộ thêm thủ công 1 đáp án cần rà soát."""
     q, a = (question or "").strip(), (answer or "").strip()
     if not q or not a:
         raise ValueError("question và answer là bắt buộc")
+    if not phong_ban and tag:
+        try:
+            from rag_api import catalog as ct
+            t = ct.get_topic(tag)
+            if t:
+                phong_ban = t.get("phong_ban")
+        except Exception:
+            pass
+    if not phong_ban:
+        phong_ban = "Phòng Công tác sinh viên"
     return STORE.append({
         "id": _new_id(),
         "answer_id": None,
@@ -90,6 +117,8 @@ def add_manual(*, question: str, answer: str, tag: Optional[str] = None,
         "answer": a[:8000],
         "final_answer": None,
         "tag": tag,
+        "phong_ban_id": phong_ban_id,
+        "phong_ban": phong_ban,
         "sources": [],
         "status": "cho_rasoat",
         "note": None,
@@ -156,6 +185,15 @@ def decide(item_id: str, action: str, approver: str,
 
     if action == "duyet":
         from rag_api import knowledge
+        from rag_api import catalog as ct
+        phong_ban = hit.get("phong_ban")
+        phong_ban_id = hit.get("phong_ban_id")
+        if not phong_ban and hit.get("tag"):
+            t = ct.get_topic(hit.get("tag"))
+            if t:
+                phong_ban = t.get("phong_ban")
+        if not phong_ban:
+            phong_ban = "Phòng Công tác sinh viên"
         knowledge.add_approved(
             kind="tra_loi",
             title=hit.get("question") or "Câu trả lời được phê duyệt",
@@ -164,6 +202,8 @@ def decide(item_id: str, action: str, approver: str,
             user=approver,
             ref_id=hit.get("id"),
             note=note,
+            phong_ban_id=phong_ban_id,
+            phong_ban=phong_ban,
         )
 
     owner = hit.get("feedback_user")

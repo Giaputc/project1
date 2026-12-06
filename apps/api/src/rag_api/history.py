@@ -9,49 +9,15 @@ Không cần DB 13 bảng; migrate sang CAU_HOI/CAU_TRA_LOI sau này chỉ cần
 
 from __future__ import annotations
 
-import json
-import threading
 from collections import defaultdict
-from datetime import datetime, timezone
 from typing import Any, Optional
 
-from rag_api.store import DATA_DIR  # packages/backend/core — dùng chung
+from rag_api.store import JsonlStore, DATA_DIR, now
 
-HISTORY_FILE = DATA_DIR / "lich_su.json"
-
-_lock = threading.Lock()
+STORE = JsonlStore(DATA_DIR / "lich_su.json")
 
 # meta.prompt / system_prompt rất dài, không cần cho UI → đừng lưu
 _DROP_META_KEYS = ("prompt", "system_prompt")
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _read_all() -> list[dict]:
-    if not HISTORY_FILE.exists():
-        return []
-    out: list[dict] = []
-    for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
-def _write_all(rows: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = HISTORY_FILE.with_suffix(".tmp")
-    tmp.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-        encoding="utf-8",
-    )
-    tmp.replace(HISTORY_FILE)
 
 
 def _trim(obj: Any) -> Any:
@@ -86,24 +52,20 @@ def save_item(user: str, session_id: str, item: dict) -> dict:
         "meta": _trim(item.get("meta")),
         "done": _trim(item.get("done")),
         "error": item.get("error"),
-        "created_at": _now(),
+        "created_at": now(),
     }
 
-    with _lock:
-        rows = _read_all()
-        rows = [r for r in rows
-                if not (r.get("user") == user
-                        and r.get("session_id") == sid
-                        and r.get("id") == mid)]
-        rows.append(rec)
-        _write_all(rows)
-    return rec
+    return STORE.upsert(
+        lambda r: (r.get("user") == user
+                   and r.get("session_id") == sid
+                   and r.get("id") == mid),
+        rec,
+    )
 
 
 def sessions(user: str, limit: int = 50) -> list[dict]:
     """Danh sách phiên của user — mới nhất trước."""
-    with _lock:
-        rows = [r for r in _read_all() if r.get("user") == user]
+    rows = [r for r in STORE.all() if r.get("user") == user]
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -129,8 +91,7 @@ def sessions(user: str, limit: int = 50) -> list[dict]:
 
 def load(user: str, session_id: str) -> list[dict]:
     """Tin nhắn của 1 phiên, theo thứ tự lưu."""
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     return [
         {"id": r.get("id"), "role": r.get("role"),
          "content": r.get("content") or "", "question": r.get("question"),
@@ -142,21 +103,14 @@ def load(user: str, session_id: str) -> list[dict]:
 
 
 def delete(user: str, session_id: str) -> int:
-    with _lock:
-        rows = _read_all()
-        keep = [r for r in rows
-                if not (r.get("user") == user
-                        and r.get("session_id") == session_id)]
-        removed = len(rows) - len(keep)
-        if removed:
-            _write_all(keep)
-    return removed
+    return STORE.delete(
+        lambda r: r.get("user") == user and r.get("session_id") == session_id
+    )
 
 
 def stats() -> dict:
     """Tổng quan cho admin (báo cáo 6.0)."""
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     users = {r.get("user") for r in rows}
     return {"n_messages": len(rows),
             "n_sessions": len({r.get("session_id") for r in rows}),
@@ -166,8 +120,6 @@ def stats() -> dict:
 def has(user: Optional[str], session_id: str) -> bool:
     if not user:
         return False
-    with _lock:
-        return any(
-            r.get("user") == user and r.get("session_id") == session_id
-            for r in _read_all()
-        )
+    return STORE.find(
+        lambda r: r.get("user") == user and r.get("session_id") == session_id
+    ) is not None

@@ -36,6 +36,82 @@ import numpy as np  # noqa: E402
 CORPUS = ROOT / "data" / "corpus"
 TAGS_FILE = CORPUS / "tags.json"                    # 23 tag (description/synonyms/examples)
 TAGS_MANUAL_FILE = CORPUS / "tags_manual.json"      # tag ADMIN gán tay theo chunk
+CHUNKS_DELETED_FILE = CORPUS / "chunks_deleted.json" # chunk bị admin ẩn/xoá khỏi corpus
+CHUNKS_TEXT_OVERRIDES_FILE = CORPUS / "chunks_text_overrides.json" # admin sửa nội dung chunk
+
+
+def _load_chunk_overrides() -> dict[str, str]:
+    if not CHUNKS_TEXT_OVERRIDES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CHUNKS_TEXT_OVERRIDES_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_chunk_overrides(d: dict[str, str]) -> None:
+    CHUNKS_TEXT_OVERRIDES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CHUNKS_TEXT_OVERRIDES_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _apply_chunk_overrides(loaders):
+    overrides = _load_chunk_overrides()
+    if not overrides:
+        return loaders
+    chunks, tags, tag_mat, ch_mat, bm25 = loaders
+    changed_idx = []
+    for i, c in enumerate(chunks):
+        cid = c.get("id")
+        if cid in overrides and overrides[cid].strip():
+            c["text"] = overrides[cid]
+            c["edited_override"] = True
+            changed_idx.append(i)
+    if not changed_idx:
+        return loaders
+    # re-embed overridden chunks and patch matrix
+    texts = [chunks[i]["text"] for i in changed_idx]
+    vecs = np.asarray(de.embed(texts), dtype=np.float32)
+    ch_mat = np.array(ch_mat, dtype=np.float32, copy=True)
+    for j, i in enumerate(changed_idx):
+        ch_mat[i] = vecs[j]
+    tokenized = [re.findall(r"\w+", c["text"].lower()) for c in chunks]
+    bm25_2 = de.BM25Okapi(tokenized)
+    return (chunks, tags, tag_mat, ch_mat, bm25_2)
+
+
+def _load_deleted_chunks() -> set[str]:
+    if not CHUNKS_DELETED_FILE.exists():
+        return set()
+    try:
+        data = json.loads(CHUNKS_DELETED_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(x) for x in data}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_deleted_chunks(ids: set[str]) -> None:
+    CHUNKS_DELETED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CHUNKS_DELETED_FILE.write_text(json.dumps(sorted(ids), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _filter_deleted(loaders):
+    deleted = _load_deleted_chunks()
+    if not deleted:
+        return loaders
+    chunks, tags, tag_mat, ch_mat, bm25 = loaders
+    keep_idx = [i for i, c in enumerate(chunks) if c.get("id") not in deleted]
+    if len(keep_idx) == len(chunks):
+        return loaders
+    chunks2 = [chunks[i] for i in keep_idx]
+    ch_mat2 = ch_mat[keep_idx] if hasattr(ch_mat, "__getitem__") else ch_mat
+    tokenized = [re.findall(r"\w+", c["text"].lower()) for c in chunks2]
+    bm25_2 = de.BM25Okapi(tokenized)
+    return (chunks2, tags, tag_mat, ch_mat2, bm25_2)
 
 # ---------------------------------------------------------------
 # Tham số runtime (mặc định = demo_ollama.py)
@@ -144,6 +220,7 @@ def _inject_approved(loaders: tuple) -> tuple:
     Không ghi vào chunks.jsonl (rebuild.py sinh lại từ .md), không dùng chung
     cache chunk_embeds — dùng cache bosung_embeds riêng theo id tri thức.
     """
+    import hashlib
     from rag_api import knowledge as kn
 
     chunks, tags, tag_mat, ch_mat, bm25 = loaders
@@ -156,17 +233,26 @@ def _inject_approved(loaders: tuple) -> tuple:
     if not extra:
         return loaders
 
+    def _key(c: dict) -> str:
+        h = hashlib.sha1((c.get("text") or "").encode("utf-8")).hexdigest()[:12]
+        return f"{c['id']}:{h}"
+
     cache = de.load_cache("bosung_embeds")
-    missing = [c for c in extra if c["id"] not in cache]
+    # dọn key cũ (không có hash) để tránh dùng embedding sai nội dung
+    stale = [k for k in cache if isinstance(k, str) and ":" not in k and k.startswith("TL-")]
+    for k in stale:
+        cache.pop(k, None)
+
+    missing = [c for c in extra if _key(c) not in cache]
     if missing:
         for i in range(0, len(missing), 32):
             wave = missing[i:i + 32]
             for c, v in zip(wave, de.embed([c["text"] for c in wave])):
-                cache[c["id"]] = v.tolist()
+                cache[_key(c)] = v.tolist()
             de.save_cache("bosung_embeds", cache)   # checkpoint
 
     chunks = list(chunks) + extra
-    vecs = np.asarray([cache[c["id"]] for c in extra], dtype=np.float32)
+    vecs = np.asarray([cache[_key(c)] for c in extra], dtype=np.float32)
     ch_mat = np.vstack([ch_mat, vecs])
     tokenized = [re.findall(r"\w+", c["text"].lower()) for c in chunks]
     bm25 = de.BM25Okapi(tokenized)
@@ -188,8 +274,14 @@ def ensure_loaded(blocking: bool = True) -> bool:
         try:
             t0 = time.time()
             loaders = de.load_all()
+            # Cuốn sổ tay sinh viên (corpus gốc) thuộc Phòng Công tác sinh viên
+            for c in loaders[0]:
+                c.setdefault("phong_ban", "Phòng Công tác sinh viên")
+                c.setdefault("phong_ban_id", "phong-cong-tac-sinh-vien")
+            loaders = _apply_chunk_overrides(loaders) # override nội dung chunk (admin sửa)
             loaders = _inject_approved(loaders)     # tài liệu/đáp án đã duyệt (D3→D2)
             _merge_manual_tags(loaders[0])          # tag admin gán tay (ghi đè rule)
+            loaders = _filter_deleted(loaders)      # ẩn chunk admin đã xoá
             _state["loaders"] = loaders
             _state["exemplars"] = _load_exemplars(loaders[1])
             _state["loaded"] = True
@@ -338,7 +430,12 @@ def ask_stream(question: str, params: Optional[dict] = None,
             if scoped:
                 hits = scoped
                 strict_forced = True
-            # nếu tag không có chunk nào → giữ hits fallback (retrieve thường)
+            else:
+                # tag được chọn nhưng không có chunk nào thuộc tag này -> không lấy nhầm chunk tag khác
+                hits = []
+                strict_forced = True
+                decision = "OUT_OF_SCOPE"
+                why = f"không có chunk/tài liệu nào thuộc hashtag #{forced}"
 
         # [5] build prompt (dùng search_question sạch)
         context, used = de.build_context(hits, chunks)
@@ -357,6 +454,8 @@ def ask_stream(question: str, params: Optional[dict] = None,
                 "heading": h.get("dieu") or h.get("muc") or h.get("chuong") or h.get("phan") or "",
                 "rrf": round(float(rrf), 4),
                 "text": c["text"],
+                "source_link": c.get("source_link") or None,
+                "source_kind": c.get("source_kind") or None,
             }
 
         sources = [_chunk_src(i, idx, sc) for i, (idx, sc) in enumerate(hits, 1)]
@@ -514,7 +613,8 @@ def admin_list_chunks(q: Optional[str] = None, limit: int = 300) -> list[dict]:
             "tags": c.get("tags") or [],
             "tags_rule": c.get("tags_rule") or [],
             "tags_manual": bool(c.get("tags_manual")),
-            "text_preview": c["text"][:160],
+            "text_preview": c["text"][:1200],
+            "text": c["text"][:8000],
         })
         if len(out) >= limit:
             break
@@ -569,6 +669,61 @@ def admin_reset_chunk_tags(chunk_id: str) -> dict:
     chunks, *_ = _state["loaders"]
     rule = next((c.get("tags_rule") for c in chunks if c["id"] == chunk_id), [])
     return {"chunk_id": chunk_id, "tags": list(rule or []), "reset": True}
+
+
+def admin_delete_chunk(chunk_id: str) -> dict:
+    """Admin ẩn/xoá 1 chunk khỏi corpus đang dùng (lưu blacklist, reload)."""
+    if not ensure_loaded():
+        raise RuntimeError(_state["load_error"] or "corpus chưa nạp")
+    chunks, *_ = _state["loaders"]
+    if chunk_id not in {c["id"] for c in chunks}:
+        raise ValueError(f"Không có chunk {chunk_id}")
+    deleted = _load_deleted_chunks()
+    deleted.add(chunk_id)
+    _save_deleted_chunks(deleted)
+    r = reload_corpus()
+    if not r["loaded"]:
+        raise RuntimeError(r["error"] or "reload failed")
+    return {"chunk_id": chunk_id, "deleted": True, "reload": r}
+
+
+def admin_update_chunk_text(chunk_id: str, text: str) -> dict:
+    """Admin sửa nội dung chunk. TL-*: sửa bản ghi tri thức. Chunk sổ tay: lưu override và rebuild embed."""
+    if not ensure_loaded():
+        raise RuntimeError(_state["load_error"] or "corpus chưa nạp")
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("text là bắt buộc")
+    chunks, *_ = _state["loaders"]
+    if chunk_id not in {c["id"] for c in chunks}:
+        raise ValueError(f"Không có chunk {chunk_id}")
+
+    # chunk tri thức (TL-...) -> sửa bản ghi tri thức
+    if chunk_id.startswith("TL-"):
+        from rag_api import knowledge as kn
+        kid = chunk_id[3:]
+        rec = kn.get(kid)
+        if not rec:
+            raise ValueError("Không tìm thấy bản ghi tri thức của chunk này")
+        # cập nhật text/title giữ nguyên
+        kn.STORE.update(lambda r: r.get("id") == kid, lambda r: (r.update({"text": text[:8000], "updated_at": __import__("rag_api.store", fromlist=["now"]).now()})))
+        r = reload_corpus()
+        if not r["loaded"]:
+            raise RuntimeError(r["error"] or "reload failed")
+        return {"chunk_id": chunk_id, "updated": True, "kind": "knowledge", "reload": r}
+
+    # chunk sổ tay gốc -> lưu override + xoá cache embed để re-embed
+    overrides = _load_chunk_overrides()
+    overrides[chunk_id] = text[:8000]
+    _save_chunk_overrides(overrides)
+    cache = de.load_cache("chunk_embeds")
+    if cache:
+        # clear all to be safe/correct (small demo corpus)
+        de.save_cache("chunk_embeds", {})
+    r = reload_corpus()
+    if not r["loaded"]:
+        raise RuntimeError(r["error"] or "reload failed")
+    return {"chunk_id": chunk_id, "updated": True, "kind": "handbook", "reload": r}
 
 
 # ---------- Sửa định nghĩa tag (description / synonyms / examples) ----------

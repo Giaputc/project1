@@ -29,6 +29,7 @@ def add(
     title: str,
     body: str = "",
     ref_id: Optional[str] = None,
+    meta: Optional[dict] = None,
 ) -> dict:
     """Gửi 1 thông báo tới đúng username (guest = `khach_<guest_id>` riêng)."""
     return STORE.append({
@@ -38,6 +39,7 @@ def add(
         "title": title[:200],
         "body": body[:2000],
         "ref_id": ref_id,
+        "meta": meta or None,
         "read": False,
         "created_at": now(),
     })
@@ -51,6 +53,7 @@ def _new_id() -> str:
 def broadcast_staff(
     *, type: str, title: str, body: str = "", ref_id: Optional[str] = None,
     exclude: Optional[str] = None,
+    meta: Optional[dict] = None,
 ) -> int:
     """Gửi thông báo tới tất cả cán bộ + admin đang có trong users.json."""
     from rag_api import auth  # import muộn — tránh vòng lặp
@@ -62,7 +65,23 @@ def broadcast_staff(
         name = u.get("username")
         if exclude and name == exclude:
             continue
-        add(user=name, type=type, title=title, body=body, ref_id=ref_id)
+        add(user=name, type=type, title=title, body=body, ref_id=ref_id, meta=meta)
+        sent += 1
+    return sent
+
+def notify_admins(
+    *, type: str, title: str, body: str = "", ref_id: Optional[str] = None,
+    meta: Optional[dict] = None,
+) -> int:
+    """Gửi thông báo tới tất cả admin."""
+    from rag_api import auth  # import muộn — tránh vòng lặp
+
+    sent = 0
+    for u in auth.list_users():
+        if u.get("role") != "admin":
+            continue
+        name = u.get("username")
+        add(user=name, type=type, title=title, body=body, ref_id=ref_id, meta=meta)
         sent += 1
     return sent
 

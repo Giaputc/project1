@@ -19,6 +19,8 @@ project1/
 │  ├─ api/                       # FastAPI app (chạy được)
 │  │  ├─ src/rag_api/            # modules nghiệp vụ 1.0 → 6.0
 │  │  │  ├─ main.py              # route + auth dependency + hook tự chuyển cán bộ
+│  │  │  ├─ schemas.py           # Pydantic request models (hợp đồng dữ liệu)
+│  │  │  ├─ handoff.py           # tự động chuyển câu hỏi cho cán bộ (3.0)
 │  │  │  ├─ rag_engine.py        # RAG singleton, SSE, inject đáp án đã duyệt
 │  │  │  ├─ auth.py              # token, role, PERMISSIONS, phiên guest
 │  │  │  ├─ history.py           # D1  lịch sử theo username

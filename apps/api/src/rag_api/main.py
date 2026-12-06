@@ -60,6 +60,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
@@ -67,11 +68,13 @@ from uuid import uuid4
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from fastapi.responses import StreamingResponse
 
 from rag_api import auth
 from rag_api import catalog as ct
+from rag_api import departments as deps
+from rag_api import tag_proposals as tp
 from rag_api import feedback as fb
 from rag_api import hangcho as hq
 from rag_api import history as hs
@@ -80,10 +83,43 @@ from rag_api import notifications as nt
 from rag_api import rag_engine as eng
 from rag_api import reports as rp
 from rag_api import reviews as rv
+from rag_api.handoff import auto_handoff, handoff_from_meta
+from rag_api.schemas import (
+    AskRequest,
+    ChunkTagsRequest,
+    DocProposeRequest,
+    DepartmentRequest,
+    DocReviewRequest,
+    DocUpdateRequest,
+    FeedbackRequest,
+    GuestRequest,
+    HangChoReplyRequest,
+    HangChoRequest,
+    HistoryItemRequest,
+    LoginRequest,
+    PreheatRequest,
+    ReviewActionRequest,
+    ReviewDecideRequest,
+    ReviewManualRequest,
+    TagDefRequest,
+    TagProposalRequest,
+    TagProposalReviewRequest,
+    TopicRequest,
+    UserPatchRequest,
+    UserRequest,
+)
 
 OLLAMA = "http://localhost:11434"
 
-app = FastAPI(title="RAG API — Sổ tay sinh viên UTC (Ollama)")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Nạp corpus + embed cache ở thread nền ngay khi khởi động."""
+    threading.Thread(target=eng.ensure_loaded, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="RAG API — Sổ tay sinh viên UTC (Ollama)", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -94,190 +130,14 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
-def _warm_corpus():
-    """Nạp corpus + embed cache ở thread nền ngay khi khởi động."""
-    threading.Thread(target=eng.ensure_loaded, daemon=True).start()
-
-
 # ---------------------------------------------------------------
-# Schema
+# Schema — xem rag_api/schemas.py
 # ---------------------------------------------------------------
-class Params(BaseModel):
-    model: Optional[str] = None
-    temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(None, ge=10, le=4096)
-    topk: Optional[int] = Field(None, ge=1, le=10)
-    rrf_k: Optional[int] = Field(None, ge=1, le=200)
-    tag_boost: Optional[float] = Field(None, ge=0.0, le=5.0)
-    margin_ask: Optional[float] = Field(None, ge=0.0, le=1.0)
-    score_low: Optional[float] = Field(None, ge=0.0, le=1.0)
-    keep_alive: Optional[str] = None
-    use_llm: Optional[bool] = True
-
-
-class AskRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=2000)
-    params: Params = Params()
-    force_tag: Optional[str] = Field(
-        None,
-        description="Tag người dùng chọn thủ công khi câu hỏi mơ hồ "
-                    "(bypass quyết định theo ngưỡng, retrieve scoped theo tag này)",
-    )
-
-
-class PreheatRequest(BaseModel):
-    model: Optional[str] = None
-
-
-class LoginRequest(BaseModel):
-    username: str = Field(..., min_length=1, max_length=100)
-    password: str = Field(..., min_length=1, max_length=200)
-
-
-class GuestRequest(BaseModel):
-    """id riêng của client khách — tách lịch sử/thông báo giữa các client."""
-    guest_id: Optional[str] = Field(None, max_length=64)
-
-
-class ChunkTagsRequest(BaseModel):
-    tags: list[str] = Field(..., max_length=10)
-
-
-class TagDefRequest(BaseModel):
-    id: Optional[str] = Field(None, pattern=r"^[a-z0-9-]+$")
-    description: Optional[str] = None
-    synonyms: Optional[list[str]] = None
-    examples: Optional[list[str]] = None
-
-
-class FeedbackRequest(BaseModel):
-    """Đánh giá câu trả lời — nghiệp vụ 4.0 (kho D4)."""
-
-    answer_id: str = Field(..., min_length=1, max_length=64)
-    question: str = Field("", max_length=2000)
-    vote: str = Field(..., pattern=r"^(up|down)$")
-    so_sao: int = Field(..., ge=1, le=5)
-    nhan_xet: Optional[str] = Field(None, max_length=2000)
-    answer_preview: Optional[str] = Field(None, max_length=500)
-    answer: Optional[str] = Field(None, max_length=8000)
-    tag: Optional[str] = Field(None, max_length=64)
-    sources: Optional[list[str]] = None
-
-
-class HistoryItemRequest(BaseModel):
-    """1 tin nhắn trong lịch sử — nghiệp vụ 1.0 (kho D1)."""
-
-    session_id: str = Field(..., min_length=1, max_length=64)
-    item: dict = Field(..., description="{id, role, content, meta?, done?, error?}")
-
-
-class HangChoRequest(BaseModel):
-    """Chuyển câu hỏi cho cán bộ — nghiệp vụ 3.0 (kho D3)."""
-
-    question: str = Field(..., min_length=1, max_length=2000)
-    answer_id: Optional[str] = Field(None, max_length=64)
-    tag: Optional[str] = Field(None, max_length=64)
-    reason: Optional[str] = Field(None, max_length=300)
-    ai_answer: Optional[str] = Field(None, max_length=4000)
-
-
-class HangChoReplyRequest(BaseModel):
-    reply: str = Field(..., min_length=1, max_length=4000)
-
-
-class DocProposeRequest(BaseModel):
-    """Cán bộ đề xuất tài liệu (nghiệp vụ 5.0 / D3)."""
-
-    title: str = Field(..., min_length=1, max_length=200)
-    text: str = Field(..., min_length=1, max_length=8000)
-    tag: Optional[str] = Field(None, max_length=64)
-    source: Optional[str] = Field(None, max_length=300)
-
-
-class DocReviewRequest(BaseModel):
-    action: str = Field(..., pattern=r"^(duyet|tu_choi)$")
-    note: Optional[str] = Field(None, max_length=1000)
-
-
-class ReviewActionRequest(BaseModel):
-    note: Optional[str] = Field(None, max_length=1000)
-    edited_answer: Optional[str] = Field(None, max_length=8000)
-    huu_ich: bool = True   # cán bộ đánh giá: có đưa lên admin hay không
-
-
-class ReviewDecideRequest(BaseModel):
-    action: str = Field(..., pattern=r"^(duyet|tu_choi)$")
-    note: Optional[str] = Field(None, max_length=1000)
-
-
-class ReviewManualRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=2000)
-    answer: str = Field(..., min_length=1, max_length=8000)
-    tag: Optional[str] = Field(None, max_length=64)
-
-
-class UserRequest(BaseModel):
-    username: str = Field(..., min_length=3, max_length=50)
-    password: str = Field(..., min_length=6, max_length=200)
-    role: str = Field(..., pattern=r"^(admin|can_bo|sinh_vien)$")
-    display: Optional[str] = Field(None, max_length=80)
-
-
-class UserPatchRequest(BaseModel):
-    display: Optional[str] = Field(None, max_length=80)
-    role: Optional[str] = Field(None, pattern=r"^(admin|can_bo|sinh_vien)$")
-    password: Optional[str] = Field(None, min_length=6, max_length=200)
-
-
-class TopicRequest(BaseModel):
-    name: Optional[str] = Field(None, max_length=120)
-    description: Optional[str] = Field(None, max_length=1000)
-    phong_ban: Optional[str] = Field(None, max_length=120)
-    tag_id: Optional[str] = Field(None, max_length=64)
-
-
 def _effective_params(req: AskRequest, session: Optional[dict]) -> dict[str, Any]:
     """Chỉ admin được gửi params — guest/request thường bị bỏ qua (dùng default)."""
     if session and session.get("role") == "admin":
         return req.params.model_dump(exclude_none=True)
     return {}
-
-
-# ---------------------------------------------------------------
-# Tự động chuyển câu hỏi cho cán bộ (sơ đồ Use case: độ tin cậy < ngưỡng,
-# không truy xuất được ngữ cảnh hoặc LLM lỗi/quá thời gian)
-# ---------------------------------------------------------------
-def _auto_handoff(question: str, session: Optional[dict], reason: str, *,
-                  answer_id: Optional[str] = None, tag: Optional[str] = None,
-                  ai_answer: Optional[str] = None) -> Optional[dict]:
-    user = (session or {}).get("username") or "khach"
-    display = (session or {}).get("display") or "Khách"
-    if hq.find_recent(question, user):
-        return None                      # cùng 1 câu hỏi đã chuyển trong 10 phút
-    rec = hq.add(question=question, user=user, display=display,
-                 answer_id=answer_id, tag=tag, reason=reason[:300],
-                 ai_answer=ai_answer)
-    nt.broadcast_staff(
-        type="hang_cho_moi",
-        title="Câu hỏi mới cần cán bộ xử lý",
-        body=(question or "")[:180],
-        ref_id=rec["id"], exclude=user,
-    )
-    return rec
-
-
-def _handoff_from_meta(meta: dict, question: str, session: Optional[dict],
-                       answer_id: Optional[str] = None) -> Optional[dict]:
-    """OUT_OF_SCOPE hoặc không có nguồn → tự động đưa vào hàng chờ."""
-    out = meta.get("decision") == "OUT_OF_SCOPE"
-    no_context = not meta.get("sources")
-    if not (out or no_context):
-        return None
-    reason = meta.get("why") or ("AI không truy xuất được ngữ cảnh"
-                                 if no_context else "Độ tin cậy thấp")
-    return _auto_handoff(question, session, reason, answer_id=answer_id,
-                         tag=meta.get("top_tag"))
 
 
 # ---------------------------------------------------------------
@@ -349,7 +209,6 @@ def corpus_reload(
 # Rebuild từ .md — admin (chạy rebuild.py: chunk → tag → embed → reload)
 # ---------------------------------------------------------------
 _rebuild_lock = threading.Lock()
-_rebuild_state: dict[str, Any] = {"running": False}
 
 # Secret nội bộ: rebuild.py (script local) dùng để gọi /api/corpus/reload
 # mà không cần token admin. Lưu trong rag_api/.rebuild_secret.
@@ -380,7 +239,6 @@ def admin_rebuild(_: dict = Depends(auth.require_admin)):
     if not _rebuild_lock.acquire(blocking=False):
         return {"ok": False, "error": "Rebuild đang chạy — chờ chút"}
     try:
-        _rebuild_state["running"] = True
         t0 = time.time()
         try:
             p = subprocess.run(
@@ -398,7 +256,6 @@ def admin_rebuild(_: dict = Depends(auth.require_admin)):
             "output": out[-4000:],       # tail log cho FE hiển thị
         }
     finally:
-        _rebuild_state["running"] = False
         _rebuild_lock.release()
 
 
@@ -411,8 +268,9 @@ def ask(req: AskRequest, session: Optional[dict] = Depends(auth.current_role)):
         out = eng.ask(req.question, _effective_params(req, session),
                       force_tag=req.force_tag)
         if out.get("ok") is not False and not out.get("error"):
-            rec = _handoff_from_meta(out, req.question, session,
-                                     answer_id=out.get("answer_id"))
+            rec = handoff_from_meta(out, req.question, session,
+                                     answer_id=out.get("answer_id"),
+                                     session_id=req.session_id)
             if rec:
                 out["handoff"] = {"id": rec["id"], "status": rec["status"]}
         return out
@@ -461,16 +319,18 @@ async def ask_stream(req: AskRequest, session: Optional[dict] = Depends(auth.cur
             if isinstance(ev, dict) and ev.get("type") in ("meta", "done"):
                 ev = {**ev, "answer_id": answer_id}
             if isinstance(ev, dict) and ev.get("type") == "meta":
-                rec = _handoff_from_meta(ev, req.question, session, answer_id)
+                rec = handoff_from_meta(ev, req.question, session, answer_id,
+                                        session_id=req.session_id)
                 if rec:
                     ev = {**ev, "handoff": {"id": rec["id"],
                                             "status": rec["status"]}}
             elif isinstance(ev, dict) and ev.get("type") == "error":
                 # LLM lỗi / quá thời gian → chuyển cho cán bộ
-                rec = _auto_handoff(
+                rec = auto_handoff(
                     req.question, session,
                     f"LLM lỗi/quá thời gian: {ev.get('message', '')}"[:300],
-                    answer_id=answer_id)
+                    answer_id=answer_id,
+                    session_id=req.session_id)
                 if rec:
                     ev = {**ev, "handoff": {"id": rec["id"],
                                             "status": rec["status"]}}
@@ -509,17 +369,23 @@ def api_feedback(req: FeedbackRequest,
         )
     except ValueError as e:
         return {"ok": False, "error": str(e)}
-    # đánh giá cao → tự động đưa vào hàng rà soát chuyên môn (cán bộ → admin)
+    # tự động đưa vào hàng rà soát chuyên môn khi đánh giá cao (cán bộ → admin)
     review = rv.enqueue_from_feedback(rec)
-    if review:
-        nt.broadcast_staff(
-            type="danh_gia_moi",
-            title="Sinh viên đánh giá cao một câu trả lời",
-            body=(f"{rec.get('so_sao')} sao · {rec.get('question', '')[:120]}\n"
-                  f"Nhận xét: {(rec.get('nhan_xet') or '—')[:160]}"),
-            ref_id=review["id"],
-            exclude=(session or {}).get("username"),
-        )
+    # mọi feedback đều thông báo cho cán bộ/admin để kịp xử lý
+    stars = rec.get("so_sao") or 0
+    vote = rec.get("vote")
+    is_high = vote == "up" and int(stars) >= 4
+    nt.broadcast_staff(
+        type="danh_gia_moi",
+        title=("Sinh viên đánh giá cao một câu trả lời"
+               if is_high else "Có feedback mới từ sinh viên"),
+        body=(f"{stars} sao ({vote}) · {rec.get('question', '')[:120]}\n"
+              f"Nhận xét: {(rec.get('nhan_xet') or '—')[:160]}"),
+        ref_id=(review["id"] if review else rec.get("id")),
+        exclude=(session or {}).get("username"),
+        meta={"feedback_id": rec.get("id"), "review_id": review["id"] if review else None,
+              "answer_id": rec.get("answer_id"), "question": rec.get("question")},
+    )
     return {"ok": True, "feedback": rec,
             "review_id": review["id"] if review else None}
 
@@ -597,18 +463,44 @@ def api_hangcho_add(req: HangChoRequest,
                     s: dict = Depends(auth.require_login)):
     """Sinh viên (hoặc hệ thống khi AI thiếu tự tin) đưa vào hàng chờ."""
     try:
-        rec = hq.add(
-            question=req.question,
-            user=s.get("username"),
-            display=s.get("display"),
-            answer_id=req.answer_id,
-            tag=req.tag,
-            reason=req.reason,
-            ai_answer=req.ai_answer,
-        )
+        user = s.get("username")
+        dep = deps.get_department(req.phong_ban_id) if req.phong_ban_id else None
+        phong_ban = (dep or {}).get("name") or (req.phong_ban or "").strip() or None
+        phong_ban_id = (dep or {}).get("id") or (req.phong_ban_id or "").strip() or None
+        rec = hq.find_recent(req.question, user)
+        created = False
+        if rec is None:
+            rec = hq.add(
+                question=req.question,
+                user=user,
+                display=s.get("display"),
+                answer_id=req.answer_id,
+                session_id=req.session_id,
+                tag=req.tag,
+                reason=req.reason,
+                ai_answer=req.ai_answer,
+                phong_ban_id=phong_ban_id,
+                phong_ban=phong_ban,
+            )
+            created = True
+            title = "Câu hỏi mới cần cán bộ xử lý"
+            if phong_ban:
+                title = f"Câu hỏi mới cho {phong_ban}"
+            nt.broadcast_staff(
+                type="hang_cho_moi",
+                title=title,
+                body=(req.question or "")[:180],
+                ref_id=rec["id"], exclude=user,
+                meta={
+                    "session_id": req.session_id,
+                    "answer_id": req.answer_id,
+                    "phong_ban_id": phong_ban_id,
+                    "phong_ban": phong_ban,
+                },
+            )
     except ValueError as e:
         return {"ok": False, "error": str(e)}
-    return {"ok": True, "item": rec, "counts": hq.counts()}
+    return {"ok": True, "item": rec, "counts": hq.counts(), "deduped": not created}
 
 
 @app.get("/api/hangcho")
@@ -637,7 +529,13 @@ def api_hangcho_reply(item_id: str, req: HangChoReplyRequest,
            title="Cán bộ tư vấn đã trả lời câu hỏi của bạn",
            body=f"Câu hỏi: {rec.get('question', '')[:120]}\n\n"
                 f"Trả lời: {(rec.get('reply') or '')[:800]}",
-           ref_id=rec.get("id"))
+           ref_id=rec.get("id"),
+           meta={
+               "session_id": rec.get("session_id"),
+               "answer_id": rec.get("answer_id"),
+               "question": rec.get("question"),
+               "hangcho_id": rec.get("id"),
+           })
     return {"ok": True, "item": rec}
 
 
@@ -648,6 +546,78 @@ def api_hangcho_reply(item_id: str, req: HangChoReplyRequest,
 async def preheat(req: PreheatRequest, _: dict = Depends(auth.require_admin)):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, lambda: eng.preheat(req.model))
+
+
+# ===============================================================
+# HASHTAG / TAG (cán bộ đề xuất, admin duyệt; gắn phòng ban)
+# ===============================================================
+@app.get("/api/tags")
+def api_tags(phong_ban_id: Optional[str] = None, s: dict = Depends(auth.require_login)):
+    """Tag có sẵn + đề xuất hashtag (cho form tri thức)."""
+    try:
+        approved = eng.admin_list_tags()
+    except Exception:
+        approved = []
+    # nếu là cán bộ, mặc định phòng ban của mình
+    dep_id = phong_ban_id
+    if s.get("role") == "can_bo":
+        dep_id = s.get("phong_ban_id") or dep_id
+    proposals = tp.items(phong_ban_id=dep_id, limit=200)
+    return {"ok": True, "tags": approved, "proposals": proposals}
+
+
+@app.post("/api/tags/propose")
+def api_tag_propose(req: TagProposalRequest, s: dict = Depends(auth.require_permission("propose_doc"))):
+    try:
+        dep = deps.get_department(req.phong_ban_id) if req.phong_ban_id else None
+        phong_ban_id = (dep or {}).get("id") or req.phong_ban_id or s.get("phong_ban_id")
+        phong_ban = (dep or {}).get("name") or req.phong_ban or s.get("phong_ban")
+        if s.get("role") == "can_bo":
+            phong_ban_id = s.get("phong_ban_id") or phong_ban_id
+            phong_ban = s.get("phong_ban") or phong_ban
+        # không cho trùng tag đã có chính thức
+        tag_id = tp.normalize_id(req.name)
+        if tag_id and tag_id in eng.valid_tag_ids():
+            return {"ok": True, "item": {"tag_id": tag_id, "status": "da_duyet", "hashtag": f"#{tag_id}"}, "existing": True}
+        rec = tp.propose(name=req.name, phong_ban_id=phong_ban_id, phong_ban=phong_ban,
+                         description=req.description, user=s.get("username"), display=s.get("display"))
+        nt.notify_admins(type="he_thong", title="Hashtag mới chờ duyệt",
+                         body=f"#{rec.get('tag_id')} · {rec.get('phong_ban') or 'Chưa rõ phòng ban'}",
+                         ref_id=rec.get("id"), meta={"tag_id": rec.get("tag_id"), "phong_ban_id": rec.get("phong_ban_id")})
+        return {"ok": True, "item": rec}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/admin/tag-proposals")
+def admin_tag_proposals(status: Optional[str] = None, phong_ban_id: Optional[str] = None,
+                        limit: int = 200, _: dict = Depends(auth.require_permission("manage_topics"))):
+    rows = tp.items(status=status, phong_ban_id=phong_ban_id, limit=limit)
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/admin/tag-proposals/{proposal_id}/review")
+def admin_tag_proposal_review(proposal_id: str, req: TagProposalReviewRequest,
+                              s: dict = Depends(auth.require_permission("manage_topics"))):
+    rows = tp.items(limit=500)
+    rec = next((r for r in rows if r.get("id") == proposal_id), None)
+    if not rec:
+        raise HTTPException(404, "Không tìm thấy đề xuất hashtag")
+    if rec.get("status") != "cho_duyet":
+        return {"ok": False, "error": "Đề xuất này đã được xử lý"}
+    if req.action == "duyet":
+        tag_id = rec.get("tag_id")
+        if tag_id and tag_id not in eng.valid_tag_ids():
+            try:
+                eng.admin_add_tag(tag_id, rec.get("description") or f"Hashtag #{tag_id} ({rec.get('phong_ban') or 'chung'})", [], [])
+            except Exception as e:
+                # nếu đã tồn tại do race thì bỏ qua
+                if "đã tồn tại" not in str(e).lower():
+                    return {"ok": False, "error": str(e)}
+        out = tp.review(proposal_id, "duyet", s.get("username"))
+        return {"ok": True, "item": out, "tag_added": tag_id}
+    out = tp.review(proposal_id, "tu_choi", s.get("username"))
+    return {"ok": True, "item": out}
 
 
 # ===============================================================
@@ -682,7 +652,18 @@ def admin_update_tag(tag_id: str, req: TagDefRequest,
 @app.delete("/api/admin/tags/{tag_id}")
 def admin_delete_tag(tag_id: str, _: dict = Depends(auth.require_admin)):
     try:
-        return {"ok": True, **eng.admin_delete_tag(tag_id)}
+        tid = tp.normalize_id(tag_id)
+        # xoá dữ liệu liên quan tới hashtag
+        deleted_proposals = tp.STORE.delete(lambda r: (r.get("tag_id") or "") == tid)
+        deleted_knowledge = kn.STORE.delete(lambda r: (r.get("tag") or "").strip().lower() == tid)
+        deleted_reviews = rv.STORE.delete(lambda r: (r.get("tag") or "").strip().lower() == tid)
+        result = eng.admin_delete_tag(tid)
+        result.update({
+            "deleted_proposals": deleted_proposals,
+            "deleted_knowledge": deleted_knowledge,
+            "deleted_reviews": deleted_reviews,
+        })
+        return {"ok": True, **result}
     except (ValueError, RuntimeError) as e:
         return {"ok": False, "error": str(e)}
 
@@ -710,6 +691,24 @@ def admin_reset_chunk_tags(chunk_id: str,
                            _: dict = Depends(auth.require_admin)):
     try:
         return {"ok": True, **eng.admin_reset_chunk_tags(chunk_id)}
+    except (ValueError, RuntimeError) as e:
+        return {"ok": False, "error": str(e)}
+
+@app.delete("/api/admin/chunks/{chunk_id}")
+def admin_delete_chunk(chunk_id: str, _: dict = Depends(auth.require_admin)):
+    try:
+        return {"ok": True, **eng.admin_delete_chunk(chunk_id)}
+    except (ValueError, RuntimeError) as e:
+        return {"ok": False, "error": str(e)}
+
+class ChunkTextRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8000)
+
+
+@app.put("/api/admin/chunks/{chunk_id}/text")
+def admin_update_chunk_text(chunk_id: str, req: ChunkTextRequest, _: dict = Depends(auth.require_admin)):
+    try:
+        return {"ok": True, **eng.admin_update_chunk_text(chunk_id, req.text)}
     except (ValueError, RuntimeError) as e:
         return {"ok": False, "error": str(e)}
 
@@ -746,32 +745,115 @@ def api_notification_read(nid: str, s: dict = Depends(auth.require_login)):
 def api_knowledge_propose(req: DocProposeRequest,
                           s: dict = Depends(auth.require_permission("propose_doc"))):
     try:
+        dep = deps.get_department(req.phong_ban_id) if req.phong_ban_id else None
+        phong_ban_id = (dep or {}).get("id") or req.phong_ban_id or s.get("phong_ban_id")
+        phong_ban = (dep or {}).get("name") or req.phong_ban or s.get("phong_ban")
+        # cán bộ chỉ được đề xuất cho phòng ban của mình
+        if s.get("role") == "can_bo":
+            phong_ban_id = s.get("phong_ban_id") or phong_ban_id
+            phong_ban = s.get("phong_ban") or phong_ban
+
+        tag = tp.normalize_id(req.tag)
+        if not tag:
+            return {"ok": False, "error": "Hashtag là bắt buộc"}
+        # nếu tag chưa có chính thức -> tạo đề xuất hashtag (chờ admin duyệt)
+        tag_status = "da_duyet" if tag in eng.valid_tag_ids() else "cho_duyet"
+        tag_proposal = None
+        if tag_status == "cho_duyet":
+            tag_proposal = tp.propose(name=req.tag, phong_ban_id=phong_ban_id, phong_ban=phong_ban,
+                                      description=f"Hashtag đề xuất khi tạo tri thức: {req.title[:120]}",
+                                      user=s.get("username"), display=s.get("display"))
+            nt.notify_admins(type="he_thong", title="Hashtag mới chờ duyệt",
+                             body=f"#{tag} · {phong_ban or 'Chưa rõ phòng ban'}",
+                             ref_id=(tag_proposal or {}).get("id"),
+                             meta={"tag_id": tag, "phong_ban_id": phong_ban_id, "phong_ban": phong_ban})
+
         rec = kn.propose_doc(
-            title=req.title, text=req.text, tag=req.tag, source=req.source,
-            user=s.get("username"), display=s.get("display"))
+            title=req.title, text=req.text, tag=tag, source=req.source,
+            user=s.get("username"), display=s.get("display"),
+            phong_ban_id=phong_ban_id, phong_ban=phong_ban)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     nt.broadcast_staff(type="he_thong",
                        title="Có tài liệu mới đề xuất",
-                       body=req.title[:180], ref_id=rec["id"],
-                       exclude=s.get("username"))
-    return {"ok": True, "item": rec}
+                       body=f"{req.title[:140]} · #{tag}{' · ' + rec['phong_ban'] if rec.get('phong_ban') else ''}",
+                       ref_id=rec["id"], exclude=s.get("username"),
+                       meta={"phong_ban_id": rec.get("phong_ban_id"), "phong_ban": rec.get("phong_ban"), "tag": tag})
+    return {"ok": True, "item": rec, "tag_status": tag_status, "tag_proposal": tag_proposal}
 
 
 @app.get("/api/knowledge")
 def api_knowledge_list(status: Optional[str] = None,
                        kind: Optional[str] = None, limit: int = 200,
+                       phong_ban_id: Optional[str] = None,
+                       tag: Optional[str] = None,
                        _: dict = Depends(auth.require_permission("propose_doc"))):
     if status and status not in kn.VALID_STATUS:
         raise HTTPException(422, "status không hợp lệ")
-    return {"ok": True, "items": kn.items(status, kind, limit),
-            "counts": kn.counts()}
+    return {"ok": True, "items": kn.items(status, kind, limit, phong_ban_id=phong_ban_id, tag=tag),
+            "counts": kn.counts(phong_ban_id=phong_ban_id)}
+
+
+@app.get("/api/knowledge/{entry_id}")
+def api_knowledge_get(entry_id: str, _: dict = Depends(auth.require_permission("propose_doc"))):
+    rec = kn.get(entry_id)
+    if not rec:
+        raise HTTPException(404, "Không tìm thấy tài liệu")
+    return {"ok": True, "item": rec}
+
+
+@app.put("/api/knowledge/{entry_id}")
+def api_knowledge_update(entry_id: str, req: DocUpdateRequest,
+                         _: dict = Depends(auth.require_permission("propose_doc"))):
+    """Cán bộ/admin sửa tài liệu (đề xuất hoặc đã duyệt). Tự nạp lại nếu đã duyệt."""
+    try:
+        tag = tp.normalize_id(req.tag) if req.tag is not None else None
+        rec = kn.update_doc(entry_id, title=req.title, text=req.text,
+                            tag=tag, source=req.source)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if rec is None:
+        raise HTTPException(404, "Không tìm thấy tài liệu để sửa")
+    result = {"ok": True, "item": rec}
+    if rec.get("status") == "da_duyet":
+        r = eng.reload_corpus()
+        result["reloaded"] = r["loaded"]
+        result["reload_error"] = r["error"]
+    return result
+
+
+@app.delete("/api/knowledge/{entry_id}")
+def api_knowledge_delete(entry_id: str, _: dict = Depends(auth.require_permission("propose_doc"))):
+    """Xoá bản ghi tri thức. Nếu bản ghi đã duyệt, nạp lại corpus để loại khỏi AI."""
+    rec = kn.get(entry_id)
+    if not rec:
+        raise HTTPException(404, "Không tìm thấy tài liệu")
+    ok = kn.delete(entry_id)
+    if not ok:
+        raise HTTPException(404, "Không tìm thấy tài liệu")
+    result = {"ok": True, "deleted": entry_id}
+    if rec.get("status") == "da_duyet":
+        r = eng.reload_corpus()
+        result["reloaded"] = r["loaded"]
+        result["reload_error"] = r["error"]
+    return result
 
 
 @app.post("/api/knowledge/{entry_id}/review")
 def api_knowledge_review(entry_id: str, req: DocReviewRequest,
                          s: dict = Depends(auth.require_permission("approve_doc"))):
     try:
+        # nếu duyệt: tự duyệt hashtag chờ (nếu có) trước khi nạp corpus
+        pending = kn.get(entry_id)
+        if req.action == "duyet" and pending and pending.get("tag"):
+            tag_id = tp.normalize_id(pending.get("tag"))
+            if tag_id and tag_id not in eng.valid_tag_ids():
+                try:
+                    eng.admin_add_tag(tag_id, f"Hashtag #{tag_id} ({pending.get('phong_ban') or 'chung'})", [], [])
+                except Exception as e:
+                    if "đã tồn tại" not in str(e).lower():
+                        return {"ok": False, "error": f"Không thêm được hashtag: {e}"}
+            tp.mark_approved(tag_id, pending.get("phong_ban_id"), s.get("username"))
         rec = kn.review(entry_id, req.action,
                         s.get("display") or s.get("username"), req.note)
     except ValueError as e:
@@ -802,8 +884,18 @@ def api_reviews_list(status: Optional[str] = None, limit: int = 200,
 def api_reviews_manual(req: ReviewManualRequest,
                        s: dict = Depends(auth.require_permission("review_answer"))):
     try:
+        tag = tp.normalize_id(req.tag)
+        if not tag:
+            return {"ok": False, "error": "Hashtag là bắt buộc"}
+        phong_ban_id = s.get("phong_ban_id")
+        phong_ban = s.get("phong_ban")
+        if tag not in eng.valid_tag_ids():
+            tp.propose(name=req.tag, phong_ban_id=phong_ban_id, phong_ban=phong_ban,
+                       description=f"Hashtag đề xuất khi tạo Q&A rà soát: {req.question[:120]}",
+                       user=s.get("username"), display=s.get("display"))
         rec = rv.add_manual(question=req.question, answer=req.answer,
-                            tag=req.tag, user=s.get("username"))
+                            tag=tag, user=s.get("username"),
+                            phong_ban_id=phong_ban_id, phong_ban=phong_ban)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True, "item": rec}
@@ -823,6 +915,21 @@ def api_reviews_review(item_id: str, req: ReviewActionRequest,
 def api_reviews_decide(item_id: str, req: ReviewDecideRequest,
                        s: dict = Depends(auth.require_permission("approve_answer"))):
     try:
+        # nếu duyệt: cần tag và tự duyệt hashtag chờ
+        if req.action == "duyet":
+            row = rv.get(item_id)
+            if not row:
+                raise HTTPException(404, "Không tìm thấy đáp án đã rà soát")
+            tag_id = tp.normalize_id(row.get("tag") or "")
+            if not tag_id:
+                return {"ok": False, "error": "Cần gắn hashtag trước khi duyệt vào tri thức"}
+            if tag_id not in eng.valid_tag_ids():
+                try:
+                    eng.admin_add_tag(tag_id, f"Hashtag #{tag_id} ({row.get('phong_ban') or 'chung'})", [], [])
+                except Exception as e:
+                    if "đã tồn tại" not in str(e).lower():
+                        return {"ok": False, "error": f"Không thêm được hashtag: {e}"}
+            tp.mark_approved(tag_id, row.get("phong_ban_id"), s.get("username"))
         rec = rv.decide(item_id, req.action,
                         s.get("display") or s.get("username"), req.note)
     except ValueError as e:
@@ -836,6 +943,49 @@ def api_reviews_decide(item_id: str, req: ReviewDecideRequest,
         except Exception as e:
             reload_info = {"loaded": False, "error": str(e)}
     return {"ok": True, "item": rec, "reload": reload_info}
+
+
+# ===============================================================
+# PHÒNG BAN (danh mục dùng cho chuyển tiếp câu hỏi)
+# ===============================================================
+@app.get("/api/departments")
+def api_departments():
+    """Danh sách phòng ban (cho sinh viên/khách chọn khi chuyển tiếp)."""
+    return {"ok": True, "departments": deps.list_departments()}
+
+
+@app.get("/api/admin/departments")
+def admin_departments(_: dict = Depends(auth.require_permission("manage_topics"))):
+    return {"ok": True, "departments": deps.list_departments()}
+
+
+@app.post("/api/admin/departments")
+def admin_add_department(req: DepartmentRequest,
+                         _: dict = Depends(auth.require_permission("manage_topics"))):
+    try:
+        return {"ok": True, "department": deps.create(req.name, req.description or "")}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.put("/api/admin/departments/{dep_id}")
+def admin_update_department(dep_id: str, req: DepartmentRequest,
+                            _: dict = Depends(auth.require_permission("manage_topics"))):
+    try:
+        rec = deps.update(dep_id, name=req.name, description=req.description)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if rec is None:
+        raise HTTPException(404, "Không tìm thấy phòng ban")
+    return {"ok": True, "department": rec}
+
+
+@app.delete("/api/admin/departments/{dep_id}")
+def admin_delete_department(dep_id: str,
+                            _: dict = Depends(auth.require_permission("manage_topics"))):
+    if not deps.remove(dep_id):
+        raise HTTPException(404, "Không tìm thấy phòng ban")
+    return {"ok": True}
 
 
 # ===============================================================
@@ -888,8 +1038,11 @@ def admin_users(_: dict = Depends(auth.require_permission("manage_users"))):
 def admin_add_user(req: UserRequest,
                    s: dict = Depends(auth.require_permission("manage_users"))):
     try:
+        dep = deps.get_department(req.phong_ban_id) if req.phong_ban_id else None
         return {"ok": True, "user": auth.add_user(
-            req.username, req.password, req.role, req.display)}
+            req.username, req.password, req.role, req.display,
+            phong_ban_id=(dep or {}).get("id") or req.phong_ban_id,
+            phong_ban=(dep or {}).get("name") or req.phong_ban)}
     except ValueError as e:
         return {"ok": False, "error": str(e)}
 
@@ -898,9 +1051,13 @@ def admin_add_user(req: UserRequest,
 def admin_update_user(username: str, req: UserPatchRequest,
                       s: dict = Depends(auth.require_permission("manage_users"))):
     try:
+        patch = req.model_dump(exclude_none=True)
+        if "phong_ban_id" in patch:
+            dep = deps.get_department(patch.get("phong_ban_id")) if patch.get("phong_ban_id") else None
+            patch["phong_ban_id"] = (dep or {}).get("id") or patch.get("phong_ban_id")
+            patch["phong_ban"] = (dep or {}).get("name") or patch.get("phong_ban")
         return {"ok": True, "user": auth.update_user(
-            username, req.model_dump(exclude_none=True),
-            current=s.get("username"))}
+            username, patch, current=s.get("username"))}
     except ValueError as e:
         return {"ok": False, "error": str(e)}
 

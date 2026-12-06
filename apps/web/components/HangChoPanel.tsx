@@ -13,6 +13,7 @@ import {
 
 interface Props {
   onClose: () => void;
+  focusId?: string | null;
 }
 
 const EMPTY_COUNTS: HangChoCounts = {
@@ -26,7 +27,7 @@ const STATUS_LABEL: Record<HangChoItem["status"], string> = {
   da_tra_loi: "Đã trả lời",
 };
 
-export default function HangChoPanel({ onClose }: Props) {
+export default function HangChoPanel({ onClose, focusId }: Props) {
   const [tab, setTab] = useState<HangChoItem["status"]>("cho_xu_ly");
   const [items, setItems] = useState<HangChoItem[]>([]);
   const [counts, setCounts] = useState<HangChoCounts>(EMPTY_COUNTS);
@@ -50,6 +51,29 @@ export default function HangChoPanel({ onClose }: Props) {
     const t = setTimeout(() => void load(tab), 0);
     return () => clearTimeout(t);
   }, [load, tab]);
+
+  useEffect(() => {
+    if (!focusId) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      const r = await listHangCho();
+      if (cancelled) return;
+      const hit = r.items.find((x) => x.id === focusId);
+      if (hit) {
+        setTab(hit.status);
+        setItems(r.items.filter((x) => x.status === hit.status));
+        setCounts(r.counts);
+        window.setTimeout(() => {
+          const el = document.querySelector(`[data-hangcho-id="${CSS.escape(focusId)}"]`);
+          el?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 120);
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [focusId]);
 
   // Esc để đóng
   useEffect(() => {
@@ -160,10 +184,15 @@ export default function HangChoPanel({ onClose }: Props) {
 
           {!loading && items.length > 0 && (
             <ul className="space-y-3">
-              {items.map((it) => (
+              {items.map((it) => {
+                const focused = focusId === it.id;
+                return (
                 <li
                   key={it.id}
-                  className="rounded-control border border-border bg-background/60 p-3"
+                  data-hangcho-id={it.id}
+                  className={`rounded-control border bg-background/60 p-3 ${
+                    focused ? "border-brand ring-2 ring-brand/30" : "border-border"
+                  }`}
                 >
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
                     <span
@@ -177,6 +206,11 @@ export default function HangChoPanel({ onClose }: Props) {
                     </span>
                     {it.tag && (
                       <span className="font-mono">#{it.tag}</span>
+                    )}
+                    {it.phong_ban && (
+                      <span className="rounded-full border border-brand-border bg-brand-soft px-2 py-0.5 text-[10px] font-semibold text-brand">
+                        {it.phong_ban}
+                      </span>
                     )}
                     <span className="ml-auto font-mono">
                       {it.created_at.replace("T", " ").slice(0, 16)}
@@ -287,7 +321,8 @@ export default function HangChoPanel({ onClose }: Props) {
                     )
                   )}
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </div>

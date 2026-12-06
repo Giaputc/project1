@@ -10,48 +10,15 @@ Xảy ra khi: AI không đủ tin cậy (decision OUT_OF_SCOPE), hỏi lại qu�
 
 from __future__ import annotations
 
-import json
-import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import uuid4
 
-from rag_api.store import DATA_DIR  # packages/backend/core — dùng chung
+from rag_api.store import JsonlStore, DATA_DIR, now
 
-QUEUE_FILE = DATA_DIR / "hang_cho.json"
-
-_lock = threading.Lock()
+STORE = JsonlStore(DATA_DIR / "hang_cho.json")
 
 VALID_STATUS = {"cho_xu_ly", "da_tra_loi"}
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _read_all() -> list[dict]:
-    if not QUEUE_FILE.exists():
-        return []
-    out: list[dict] = []
-    for line in QUEUE_FILE.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
-def _write_all(rows: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = QUEUE_FILE.with_suffix(".tmp")
-    tmp.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-        encoding="utf-8",
-    )
-    tmp.replace(QUEUE_FILE)
 
 
 def add(
@@ -60,9 +27,12 @@ def add(
     user: Optional[str] = None,
     display: Optional[str] = None,
     answer_id: Optional[str] = None,
+    session_id: Optional[str] = None,
     tag: Optional[str] = None,
     reason: Optional[str] = None,
     ai_answer: Optional[str] = None,
+    phong_ban_id: Optional[str] = None,
+    phong_ban: Optional[str] = None,
 ) -> dict:
     """Đưa 1 câu hỏi vào hàng chờ chờ cán bộ."""
     q = (question or "").strip()
@@ -75,26 +45,24 @@ def add(
         "user": user,
         "display": display,
         "answer_id": answer_id,
+        "session_id": session_id,
         "tag": tag,
         "reason": reason,
         "ai_answer": (ai_answer or "")[:1000] or None,
+        "phong_ban_id": (phong_ban_id or "").strip()[:64] or None,
+        "phong_ban": (phong_ban or "").strip()[:120] or None,
         "status": "cho_xu_ly",
         "reply": None,
         "replied_by": None,
         "replied_at": None,
-        "created_at": _now(),
+        "created_at": now(),
     }
-    with _lock:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with QUEUE_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return rec
+    return STORE.append(rec)
 
 
 def items(status: Optional[str] = None, limit: int = 200) -> list[dict]:
     """Danh sách hàng chờ — mới nhất trước."""
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     if status:
         rows = [r for r in rows if r.get("status") == status]
     rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
@@ -106,34 +74,26 @@ def reply(item_id: str, reply_text: str, replied_by: str) -> Optional[dict]:
     text = (reply_text or "").strip()
     if not text:
         raise ValueError("reply là bắt buộc")
-    with _lock:
-        rows = _read_all()
-        hit = next((r for r in rows if r.get("id") == item_id), None)
-        if hit is None:
-            return None
-        hit.update({
+
+    def _mutate(r: dict) -> None:
+        r.update({
             "status": "da_tra_loi",
             "reply": text[:4000],
             "replied_by": replied_by,
-            "replied_at": _now(),
+            "replied_at": now(),
         })
-        _write_all(rows)
-    return hit
+
+    return STORE.update(lambda r: r.get("id") == item_id, _mutate)
 
 
 def get(item_id: str) -> Optional[dict]:
-    with _lock:
-        rows = _read_all()
-    return next((r for r in rows if r.get("id") == item_id), None)
+    return STORE.find(lambda r: r.get("id") == item_id)
 
 
 def find_recent(question: str, user: Optional[str] = None,
                 within_s: int = 600) -> Optional[dict]:
     """Chống tự động chuyển trùng lặp cho cùng 1 câu hỏi trong 1 phiên ngắn."""
-    from datetime import timedelta
-
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     q = (question or "").strip()
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=within_s)
     for r in reversed(rows):
@@ -151,8 +111,7 @@ def find_recent(question: str, user: Optional[str] = None,
 
 
 def counts() -> dict:
-    with _lock:
-        rows = _read_all()
+    rows = STORE.all()
     cho = sum(1 for r in rows if r.get("status") == "cho_xu_ly")
     return {
         "cho_xu_ly": cho,

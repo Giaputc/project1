@@ -6,14 +6,18 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   adminAddUser,
+  adminDeleteDepartment,
   adminDeleteTopic,
   adminDeleteUser,
+  adminListDepartments,
   adminListTopics,
   adminListUsers,
   adminReports,
+  adminSaveDepartment,
   adminSaveTopic,
   adminUpdateUser,
   type AdminUser,
+  type Department,
   type ReportData,
   type RoleOption,
   type Topic,
@@ -24,7 +28,7 @@ interface Props {
   initialTab?: Tab;
 }
 
-export type Tab = "users" | "topics" | "reports";
+export type Tab = "users" | "topics" | "departments" | "reports";
 
 const INPUT =
   "w-full rounded-control border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-3";
@@ -36,6 +40,7 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [roles, setRoles] = useState<RoleOption[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
   const [report, setReport] = useState<ReportData | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
@@ -45,6 +50,7 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
   const [uPass, setUPass] = useState("");
   const [uRole, setURole] = useState<AdminUser["role"]>("sinh_vien");
   const [uDisplay, setUDisplay] = useState("");
+  const [uDepId, setUDepId] = useState("");
   const [pwFor, setPwFor] = useState<string | null>(null);
   const [pwDraft, setPwDraft] = useState("");
 
@@ -55,22 +61,30 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
   const [tDept, setTDept] = useState("");
   const [filter, setFilter] = useState("");
 
+  // department form
+  const [selectedDep, setSelectedDep] = useState<string | null>(null);
+  const [dName, setDName] = useState("");
+  const [dDesc, setDDesc] = useState("");
+  const [depFilter, setDepFilter] = useState("");
+
   const loadUsers = useCallback(async () => {
     const r = await adminListUsers();
     setUsers(r.users);
     setRoles(r.roles);
   }, []);
   const loadTopics = useCallback(async () => { setTopics(await adminListTopics()); }, []);
+  const loadDepartments = useCallback(async () => { setDepartments(await adminListDepartments()); }, []);
   const loadReport = useCallback(async () => { setReport(await adminReports()); }, []);
 
   useEffect(() => {
     const t = setTimeout(() => {
       void loadUsers();
       void loadTopics();
+      void loadDepartments();
       void loadReport();
     }, 0);
     return () => clearTimeout(t);
-  }, [loadUsers, loadTopics, loadReport]);
+  }, [loadUsers, loadTopics, loadDepartments, loadReport]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
@@ -88,24 +102,58 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
 
   const addUser = async () => {
     if (!uName.trim() || !uPass) return;
+    const dep = departments.find((d) => d.id === uDepId) ?? null;
+    if (uRole === "can_bo" && !dep) {
+      setMsg({ text: "Chọn phòng ban cho cán bộ.", ok: false });
+      return;
+    }
     setBusy(true); setMsg(null);
     const r = await adminAddUser({
       username: uName.trim(), password: uPass, role: uRole,
       display: uDisplay.trim() || undefined,
+      phong_ban_id: uRole === "can_bo" ? dep?.id ?? null : null,
+      phong_ban: uRole === "can_bo" ? dep?.name ?? null : null,
     });
     setBusy(false);
     if (!r.ok) { setMsg({ text: r.error ?? "Không thêm được", ok: false }); return; }
-    setUName(""); setUPass(""); setUDisplay("");
+    setUName(""); setUPass(""); setUDisplay(""); setUDepId("");
     setMsg({ text: "Đã thêm người dùng.", ok: true });
     void loadUsers();
   };
 
-  const setRole = async (username: string, role: AdminUser["role"]) => {
+  const changeRole = async (username: string, role: AdminUser["role"], currentDepId: string | null) => {
+    const patch: { role: AdminUser["role"]; phong_ban_id?: string | null; phong_ban?: string | null } = { role };
+    if (role === "can_bo") {
+      const dep = departments.find((d) => d.id === (currentDepId ?? "")) ?? departments[0] ?? null;
+      if (!dep) {
+        setMsg({ text: "Hãy tạo phòng ban trước khi gán cán bộ.", ok: false });
+        return;
+      }
+      patch.phong_ban_id = dep.id;
+      patch.phong_ban = dep.name;
+    } else {
+      patch.phong_ban_id = null;
+      patch.phong_ban = null;
+    }
     setBusy(true);
-    const r = await adminUpdateUser(username, { role });
+    const r = await adminUpdateUser(username, patch);
     setBusy(false);
     setMsg(r.ok ? { text: `Đã đổi quyền ${username} → ${role}`, ok: true }
                 : { text: r.error ?? "Không đổi được quyền", ok: false });
+    void loadUsers();
+  };
+
+  const setUserDepartment = async (username: string, depId: string) => {
+    const dep = departments.find((d) => d.id === depId) ?? null;
+    if (!dep) {
+      setMsg({ text: "Chọn phòng ban hợp lệ.", ok: false });
+      return;
+    }
+    setBusy(true);
+    const r = await adminUpdateUser(username, { phong_ban_id: dep.id, phong_ban: dep.name });
+    setBusy(false);
+    setMsg(r.ok ? { text: `Đã gán phòng ban ${dep.name}.`, ok: true }
+                : { text: r.error ?? "Không gán được phòng ban", ok: false });
     void loadUsers();
   };
 
@@ -151,8 +199,45 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
     void loadTopics();
   };
 
+  const pickDepartment = (d: Department) => {
+    setSelectedDep(d.id);
+    setDName(d.name);
+    setDDesc(d.description ?? "");
+    setMsg(null);
+  };
+
+  const saveDepartment = async () => {
+    if (!dName.trim()) return;
+    setBusy(true);
+    const r = await adminSaveDepartment({
+      id: selectedDep ?? undefined,
+      name: dName.trim(),
+      description: dDesc,
+    });
+    setBusy(false);
+    if (!r.ok) { setMsg({ text: r.error ?? "Không lưu được phòng ban", ok: false }); return; }
+    setMsg({ text: "Đã lưu phòng ban.", ok: true });
+    if (!selectedDep && r.department?.id) {
+      setSelectedDep(r.department.id);
+    }
+    await loadDepartments();
+  };
+
+  const removeDepartment = async () => {
+    if (!selectedDep) return;
+    setBusy(true);
+    const r = await adminDeleteDepartment(selectedDep);
+    setBusy(false);
+    if (!r.ok) { setMsg({ text: r.error ?? "Không xoá được phòng ban", ok: false }); return; }
+    setSelectedDep(null); setDName(""); setDDesc("");
+    setMsg({ text: "Đã xoá phòng ban.", ok: true });
+    void loadDepartments();
+  };
+
   const visibleTopics = topics.filter((t) =>
     !filter || `${t.name} ${t.phong_ban} ${t.description}`.toLowerCase().includes(filter.toLowerCase()));
+  const visibleDepartments = departments.filter((d) =>
+    !depFilter || `${d.name} ${d.description ?? ""}`.toLowerCase().includes(depFilter.toLowerCase()));
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -163,7 +248,7 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
           <div className="min-w-0 flex-1">
             <h2 id="admin-title" className="text-sm font-semibold">Quản trị hệ thống</h2>
             <p className="text-[11px] text-muted-foreground">
-              {users.length} người dùng · {topics.length} chủ đề · báo cáo D1/D4/D5
+              {users.length} người dùng · {departments.length} phòng ban · {topics.length} chủ đề
             </p>
           </div>
           <button onClick={onClose} aria-label="Đóng"
@@ -175,7 +260,7 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
         </div>
 
         <div className="flex shrink-0 gap-1 border-b border-border px-4 py-2" role="tablist">
-          {([["users", "👥 Người dùng"], ["topics", "🏷 Chủ đề / Phòng ban"], ["reports", "📊 Báo cáo"]] as const)
+          {([["users", "👥 Người dùng"], ["departments", "🏢 Phòng ban"], ["topics", "🏷 Chủ đề"], ["reports", "📊 Báo cáo"]] as const)
             .map(([k, label]) => (
               <button key={k} role="tab" aria-selected={tab === k}
                 onClick={() => { setTab(k); setMsg(null); }}
@@ -212,7 +297,15 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
                     <option key={r.id} value={r.id}>{r.name}</option>
                   ))}
                 </select>
-                <button type="submit" disabled={busy || !uName.trim() || !uPass}
+                {uRole === "can_bo" && (
+                  <select value={uDepId} onChange={(e) => setUDepId(e.target.value)} className={INPUT}>
+                    <option value="">-- Chọn phòng ban cho cán bộ --</option>
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>{d.name}</option>
+                    ))}
+                  </select>
+                )}
+                <button type="submit" disabled={busy || !uName.trim() || !uPass || (uRole === "can_bo" && !uDepId)}
                   className="h-8 rounded-control bg-brand px-4 text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40 sm:col-span-2">
                   + Thêm người dùng
                 </button>
@@ -227,13 +320,25 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
                       </span>
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium">{u.display}</p>
-                        <p className="truncate font-mono text-[11px] text-muted-foreground">{u.username}</p>
+                        <p className="truncate font-mono text-[11px] text-muted-foreground">
+                          {u.username}{u.role === "can_bo" && u.phong_ban ? ` · ${u.phong_ban}` : ""}
+                        </p>
                       </div>
                       <select value={u.role} disabled={busy}
-                        onChange={(e) => void setRole(u.username, e.target.value as AdminUser["role"])}
+                        onChange={(e) => void changeRole(u.username, e.target.value as AdminUser["role"], u.phong_ban_id ?? null)}
                         className="h-8 rounded-control border border-input bg-background px-2 text-xs focus-visible:ring-3">
                         {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                       </select>
+                      {u.role === "can_bo" && (
+                        <select value={u.phong_ban_id ?? ""} disabled={busy}
+                          onChange={(e) => void setUserDepartment(u.username, e.target.value)}
+                          className="h-8 rounded-control border border-input bg-background px-2 text-xs focus-visible:ring-3">
+                          <option value="">-- Chọn phòng ban --</option>
+                          {departments.map((d) => (
+                            <option key={d.id} value={d.id}>{d.name}</option>
+                          ))}
+                        </select>
+                      )}
                       <button disabled={busy} onClick={() => {
                         setPwFor(pwFor === u.username ? null : u.username); setPwDraft("");
                       }} className={`${BTN} border-border text-muted-foreground hover:text-foreground`}>
@@ -261,6 +366,61 @@ export default function AdminPanel({ onClose, initialTab = "users" }: Props) {
               <p className="text-[11px] text-muted-foreground/70">
                 Đổi role/mật khẩu → token cũ hết hiệu lực, người dùng đăng nhập lại.
               </p>
+            </div>
+          )}
+
+          {tab === "departments" && (
+            <div className="grid gap-4 md:grid-cols-[1fr_16rem]">
+              <div>
+                <input value={depFilter} onChange={(e) => setDepFilter(e.target.value)}
+                  placeholder="Tìm phòng ban..." className={INPUT} />
+                <ul className="mt-2 space-y-1">
+                  {visibleDepartments.map((d) => (
+                    <li key={d.id}>
+                      <button onClick={() => pickDepartment(d)}
+                        className={`flex w-full items-center gap-2 rounded-control px-3 py-2 text-left text-xs transition focus-visible:ring-3 ${
+                          selectedDep === d.id ? "bg-brand-soft text-brand" : "hover:bg-accent"
+                        }`}>
+                        <span className="min-w-0 flex-1 truncate font-medium">{d.name}</span>
+                        <span className="max-w-[45%] truncate text-[10px] text-muted-foreground">
+                          {d.description || d.id}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                  {visibleDepartments.length === 0 && (
+                    <p className="py-4 text-center text-xs text-muted-foreground">Chưa có phòng ban.</p>
+                  )}
+                </ul>
+              </div>
+              <div className="space-y-2 rounded-control border border-border bg-background/60 p-3">
+                <h3 className="text-xs font-medium">
+                  {selectedDep ? "Sửa phòng ban" : "Thêm phòng ban mới"}
+                </h3>
+                <input value={dName} onChange={(e) => setDName(e.target.value)}
+                  placeholder="Tên phòng ban" className={INPUT} />
+                <textarea value={dDesc} onChange={(e) => setDDesc(e.target.value)}
+                  rows={4} placeholder="Mô tả (không bắt buộc)" className={`${INPUT} resize-none`} />
+                <button disabled={busy || !dName.trim()} onClick={() => void saveDepartment()}
+                  className="h-8 w-full rounded-control bg-brand text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40">
+                  {selectedDep ? "Lưu thay đổi" : "+ Thêm phòng ban"}
+                </button>
+                {selectedDep && (
+                  <div className="flex gap-2">
+                    <button onClick={() => { setSelectedDep(null); setDName(""); setDDesc(""); }}
+                      className={`${BTN} flex-1 border-border text-muted-foreground`}>
+                      Bỏ chọn
+                    </button>
+                    <button disabled={busy} onClick={() => void removeDepartment()}
+                      className={`${BTN} flex-1 border-destructive/40 text-destructive`}>
+                      Xoá
+                    </button>
+                  </div>
+                )}
+                <p className="text-[10px] text-muted-foreground/70">
+                  Phòng ban được dùng khi sinh viên/khách chuyển tiếp câu hỏi cho cán bộ.
+                </p>
+              </div>
             </div>
           )}
 

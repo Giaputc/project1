@@ -32,7 +32,7 @@ Repo này đã có `.venv` và `apps/web/node_modules`. Nếu cần cài lại t
 cd /home/phamvangiap/Projects/project1
 
 python3 -m venv .venv
-.venv/bin/pip install fastapi uvicorn httpx numpy rank-bm25 pydantic python-multipart pytest
+.venv/bin/pip install -r requirements.txt
 
 cd apps/web && npm install
 ```

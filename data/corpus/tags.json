@@ -638,6 +638,16 @@
       ],
       "parent": null,
       "examples": []
+    },
+    {
+      "id": "code-python",
+      "hashtag": "#code-python",
+      "description": "Hashtag #code-python (Công nghệ thông tin)",
+      "synonyms": [],
+      "examples": [],
+      "source": "admin",
+      "page_range": null,
+      "parent": null
     }
   ]
 }

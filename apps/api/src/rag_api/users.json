@@ -12,7 +12,9 @@
       "salt": "74b8698b60f2e9a7",
       "password_hash": "21a7ae49fe733f36b2364d96c2b60ecfe1de6f37f8e22528e1cebd08bdded49e",
       "role": "can_bo",
-      "display": "Cán bộ tư vấn"
+      "display": "Cán bộ tư vấn",
+      "phong_ban_id": "phong-cong-tac-sinh-vien",
+      "phong_ban": "Phòng Công tác sinh viên"
     },
     {
       "username": "sinhvien",
@@ -20,6 +22,15 @@
       "password_hash": "af8b62851d8b024e501072eaf88c22e606c7fece3604b6aee91c085ae47e71f1",
       "role": "sinh_vien",
       "display": "Sinh Vien"
+    },
+    {
+      "username": "canbo1",
+      "salt": "795f470e42b581d7",
+      "password_hash": "ac37d5743b167a655f7ab054933998fc40a544f1c0d779f4dcee83a5883a0952",
+      "role": "can_bo",
+      "display": "Cong Nghe Thong Tin",
+      "phong_ban_id": "cong-nghe-thong-tin",
+      "phong_ban": "Công nghệ thông tin"
     }
   ]
 }

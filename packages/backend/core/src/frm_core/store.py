@@ -27,20 +27,21 @@ class JsonlStore:
         self.lock = threading.RLock()
 
     def all(self) -> list[dict]:
-        if not self.path.exists():
-            return []
-        out: list[dict] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    out.append(row)
-            except json.JSONDecodeError:
-                continue
-        return out
+        with self.lock:
+            if not self.path.exists():
+                return []
+            out: list[dict] = []
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        out.append(row)
+                except json.JSONDecodeError:
+                    continue
+            return out
 
     def append(self, rec: dict) -> dict:
         with self.lock:
@@ -74,6 +75,19 @@ class JsonlStore:
             mutate(hit)
             self.write_all(rows)
             return hit
+
+    def upsert(self, predicate: Callable[[dict], bool], rec: dict) -> dict:
+        """Thay bản ghi đầu tiên thỏa predicate bằng `rec`; chưa có thì append."""
+        with self.lock:
+            rows = self.all()
+            for i, row in enumerate(rows):
+                if predicate(row):
+                    rows[i] = rec
+                    break
+            else:
+                rows.append(rec)
+            self.write_all(rows)
+            return rec
 
     def delete(self, predicate: Callable[[dict], bool]) -> int:
         with self.lock:

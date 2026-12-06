@@ -25,6 +25,13 @@ export interface TransferPayload {
   tag?: string | null;
   reason: string;
   ai_answer?: string | null;
+  phong_ban_id?: string | null;
+  phong_ban?: string | null;
+}
+
+export interface DepartmentOption {
+  id: string;
+  name: string;
 }
 
 const DECISION_STYLE: Record<string, { label: string; cls: string }> = {
@@ -96,6 +103,17 @@ function Sources({ meta, admin }: { meta: MetaEvent; admin?: boolean }) {
                     </span>
                   ))}
                   <span className="mt-1 block text-foreground">{s.heading}</span>
+                  {(s.source_link || s.id.startsWith("TL-")) && (
+                    <span className="mt-1 block text-[11px] text-muted-foreground">
+                      Tài liệu: {s.source_link ? (
+                        /^https?:\/\//i.test(s.source_link) ? (
+                          <a href={s.source_link} target="_blank" rel="noreferrer noopener" className="text-brand underline underline-offset-2 break-all">{s.source_link}</a>
+                        ) : <span className="break-all">{s.source_link}</span>
+                      ) : (
+                        <span className="break-all">{s.heading || s.id}</span>
+                      )}
+                    </span>
+                  )}
                 </summary>
                 <p className="mt-2 whitespace-pre-wrap border-l-2 border-brand-border pl-2 leading-relaxed text-muted-foreground">
                   {s.text}
@@ -168,6 +186,7 @@ interface Props {
   admin?: boolean;
   /** Chuyển câu hỏi sang hàng chờ cán bộ (D3) */
   onTransfer?: (p: TransferPayload) => Promise<{ ok: boolean; error?: string }>;
+  departments?: DepartmentOption[];
 }
 
 export default function ChatMessage({
@@ -176,10 +195,13 @@ export default function ChatMessage({
   pickingDisabled,
   admin,
   onTransfer,
+  departments = [],
 }: Props) {
   // hooks phải gọi trước nhánh return của user message
   const [transfer, setTransfer] = useState<"idle" | "sending" | "done">("idle");
   const [transferErr, setTransferErr] = useState<string | null>(null);
+  const [showTransfer, setShowTransfer] = useState(false);
+  const [depId, setDepId] = useState("");
 
   const isUser = item.role === "user";
 
@@ -216,6 +238,7 @@ export default function ChatMessage({
 
   const doTransfer = async () => {
     if (!onTransfer || transfer === "sending" || !question) return;
+    const dep = departments.find((d) => d.id === depId) ?? null;
     setTransfer("sending");
     setTransferErr(null);
     const r = await onTransfer({
@@ -224,9 +247,12 @@ export default function ChatMessage({
       tag: item.meta?.top_tag ?? null,
       reason: transferReason,
       ai_answer: item.content || null,
+      phong_ban_id: dep?.id ?? null,
+      phong_ban: dep?.name ?? null,
     });
     if (r.ok) {
       setTransfer("done");
+      setShowTransfer(false);
     } else {
       setTransfer("idle");
       setTransferErr(r.error ?? "Không chuyển được câu hỏi");
@@ -324,20 +350,54 @@ export default function ChatMessage({
             <div className="mt-3 border-t border-border pt-2.5">
               {transfer === "done" ? (
                 <p className="text-[11px] text-brand">
-                  ✓ Đã chuyển cho cán bộ tư vấn — cán bộ sẽ trả lời trực tiếp.
+                  ✓ Đã chuyển cho cán bộ tư vấn{depId ? ` (${departments.find((d) => d.id === depId)?.name ?? "phòng ban đã chọn"})` : ""} — cán bộ sẽ trả lời trực tiếp.
                 </p>
-              ) : transferErr ? (
-                <p className="text-[11px] text-destructive">⚠ {transferErr}</p>
               ) : (
-                <button
-                  onClick={() => void doTransfer()}
-                  disabled={transfer === "sending" || pickingDisabled}
-                  className="text-[11px] text-muted-foreground underline decoration-border underline-offset-2 transition hover:text-brand focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
-                >
-                  {transfer === "sending"
-                    ? "Đang chuyển..."
-                    : "⟶ Chuyển câu hỏi cho cán bộ tư vấn"}
-                </button>
+                <div className="space-y-2">
+                  {!showTransfer ? (
+                    <button
+                      onClick={() => { setShowTransfer(true); setTransferErr(null); }}
+                      disabled={transfer === "sending" || pickingDisabled}
+                      className="text-[11px] text-muted-foreground underline decoration-border underline-offset-2 transition hover:text-brand focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+                    >
+                      ⟶ Chuyển câu hỏi cho cán bộ tư vấn
+                    </button>
+                  ) : (
+                    <div className="rounded-control border border-border bg-background/60 p-2.5">
+                      <p className="text-[11px] font-medium text-foreground">Chọn phòng ban tiếp nhận</p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <select
+                          value={depId}
+                          onChange={(e) => setDepId(e.target.value)}
+                          className="h-8 min-w-[180px] rounded-control border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring focus-visible:ring-3"
+                        >
+                          <option value="">-- Chọn phòng ban --</option>
+                          {departments.map((d) => (
+                            <option key={d.id} value={d.id}>{d.name}</option>
+                          ))}
+                        </select>
+                        <button
+                          onClick={() => void doTransfer()}
+                          disabled={transfer === "sending" || pickingDisabled || (departments.length > 0 && !depId)}
+                          className="h-8 rounded-control bg-brand px-3 text-xs font-medium text-brand-foreground hover:opacity-90 disabled:opacity-40"
+                        >
+                          {transfer === "sending" ? "Đang chuyển..." : "Gửi"}
+                        </button>
+                        <button
+                          onClick={() => { setShowTransfer(false); setTransferErr(null); }}
+                          disabled={transfer === "sending"}
+                          className="h-8 rounded-control border border-border px-3 text-xs text-muted-foreground hover:bg-accent"
+                        >
+                          Huỷ
+                        </button>
+                      </div>
+                      {departments.length === 0 && (
+                        <p className="mt-2 text-[10px] text-muted-foreground">Chưa có phòng ban, câu hỏi sẽ gửi vào hàng chờ chung.</p>
+                      )}
+                      {transferErr && <p className="mt-2 text-[11px] text-destructive">⚠ {transferErr}</p>}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}

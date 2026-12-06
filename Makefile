@@ -9,10 +9,14 @@ UVICORN := .venv/bin/uvicorn
 # scripts   → pipeline RAG CLI (demo_ollama, gan_tag, rebuild)
 export PYTHONPATH := apps/api/src:packages/backend/core/src:scripts:$(PYTHONPATH)
 
-.PHONY: dev dev-api dev-web check smoke rebuild rebuild-dry
+.PHONY: dev dev-api dev-web install check smoke rebuild rebuild-dry
 
 dev:
 	$(MAKE) -j2 dev-api dev-web
+
+install:
+	$(PYTHON) -m pip install -r requirements.txt
+	cd apps/web && npm install
 
 dev-api:
 	$(UVICORN) rag_api.main:app --reload --port 8000

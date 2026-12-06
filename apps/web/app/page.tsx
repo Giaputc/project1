@@ -13,6 +13,7 @@ import ChatMessage, {
   type TransferPayload,
 } from "@/components/ChatMessage";
 import TagManager from "@/components/TagManager";
+import ChunkManager from "@/components/ChunkManager";
 import FeedbackStats from "@/components/FeedbackStats";
 import HangChoPanel from "@/components/HangChoPanel";
 import NotificationBell from "@/components/NotificationBell";
@@ -22,6 +23,7 @@ import {
   addHangCho,
   askStream,
   clearSession,
+  listDepartments,
   deleteHistorySession,
   fetchHealth,
   getSession,
@@ -36,8 +38,10 @@ import {
   type HangChoCounts,
   type HistorySession,
   type MetaEvent,
+  type Notification,
   type RParams,
   type Session,
+  type Department,
 } from "@/lib/api";
 
 const DEFAULT_PARAMS: RParams = {
@@ -84,6 +88,7 @@ export default function Page() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [tagManagerOpen, setTagManagerOpen] = useState(false);
+  const [chunkManagerOpen, setChunkManagerOpen] = useState(false);
   // navOpen = thu gọn (desktop) · drawer = mở thanh bên (mobile)
   const [navOpen, setNavOpen] = useState(true);
   const [drawer, setDrawer] = useState(false);
@@ -94,10 +99,13 @@ export default function Page() {
   const [activeSid, setActiveSid] = useState<string>("");
   const [history, setHistory] = useState<HistorySession[]>([]);
   const [loadingSid, setLoadingSid] = useState<string | null>(null);
+  const [highlightAnswerId, setHighlightAnswerId] = useState<string | null>(null);
 
   // ---- Hàng chờ cán bộ (nghiệp vụ 3.0 / D3) ----
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueCounts, setQueueCounts] = useState<HangChoCounts>(EMPTY_QUEUE);
+  const [queueFocusId, setQueueFocusId] = useState<string | null>(null);
+  const [departments, setDepartments] = useState<Department[]>([]);
 
   // ---- Tri thức & quản trị (nghiệp vụ 4.0/5.0/6.0) ----
   const [knowledgeOpen, setKnowledgeOpen] = useState(false);
@@ -159,6 +167,10 @@ export default function Page() {
     setQueueCounts(r.counts);
   }, []);
 
+  const refreshDepartments = useCallback(async () => {
+    setDepartments(await listDepartments());
+  }, []);
+
   // Khôi phục đúng phiên của danh tính hiện tại (admin / canbo / sv / guest riêng)
   useEffect(() => {
     if (!authChecked || !session) return;
@@ -166,6 +178,7 @@ export default function Page() {
     const t = setTimeout(() => {
       void refreshHistory().then(async (rows) => {
         void refreshQueue();
+        void refreshDepartments();
         const saved = readActiveSid(session.username);
         if (cancelled || !saved) return;
         if (!rows.some((h) => h.session_id === saved)) return;
@@ -240,7 +253,7 @@ export default function Page() {
       try {
         // khách gửi {} — server tự dùng default (an toàn cả lớp server)
         const effective = isAdmin ? params : {};
-        for await (const ev of askStream(q, effective, ac.signal, forceTag)) {
+        for await (const ev of askStream(q, effective, ac.signal, forceTag, sid)) {
           if (ev.type === "meta") {
             metaEv = ev;
             updateItem(botId, { meta: ev });
@@ -300,6 +313,7 @@ export default function Page() {
   const clearChat = () => {
     if (busy) stop();
     setItems([]);
+    setHighlightAnswerId(null);
     // bắt đầu phiên trống — câu hỏi tiếp theo không dính vào phiên cũ
     setActiveSid(makeSid());
   };
@@ -312,6 +326,7 @@ export default function Page() {
 
   const openSession = async (sid: string) => {
     if (busy || loadingSid) return;
+    setHighlightAnswerId(null);
     setLoadingSid(sid);
     const loaded = await loadHistorySession(sid);
     setActiveSid(sid);
@@ -319,6 +334,57 @@ export default function Page() {
     setLoadingSid(null);
     setDrawer(false);
     inputRef.current?.focus();
+  };
+
+  const openNotification = async (n: Notification) => {
+    const sid = n.meta?.session_id ?? null;
+    const answerId = n.meta?.answer_id ?? null;
+    const hangchoId = n.meta?.hangcho_id ?? n.ref_id ?? null;
+
+    // Thông báo cho cán bộ: câu hỏi mới cần tư vấn -> mở hàng chờ và focus câu hỏi
+    if (n.type === "hang_cho_moi") {
+      setQueueFocusId(hangchoId);
+      setQueueOpen(true);
+      void refreshQueue();
+      return;
+    }
+
+    // Thông báo feedback/tài liệu/đáp án duyệt -> mở panel Tri thức (cán bộ/admin)
+    if (n.type === "danh_gia_moi" || n.type === "tai_lieu_duyet" || n.type === "tra_loi_duyet") {
+      if (isStaff) {
+        setKnowledgeOpen(true);
+        return;
+      }
+      // sinh viên: rơi xuống phần mở session nếu có session_id
+    }
+
+    // Thông báo cho sinh viên: cán bộ đã trả lời -> mở đúng đoạn chat
+    if (!sid) return;
+    if (busy || loadingSid) return;
+    setHighlightAnswerId(answerId);
+    if (sid !== activeSid) {
+      setLoadingSid(sid);
+      const loaded = await loadHistorySession(sid);
+      setActiveSid(sid);
+      setItems(loaded);
+      setLoadingSid(null);
+      setDrawer(false);
+    }
+    window.setTimeout(() => {
+      if (answerId) {
+        const el = document.querySelector(`[data-answer-id="${CSS.escape(answerId)}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          return;
+        }
+      }
+      const q = (n.meta?.question || "").trim();
+      if (q) {
+        const match = Array.from(document.querySelectorAll<HTMLElement>("[data-question]"))
+          .find((node) => (node.getAttribute("data-question") || "").trim() === q);
+        match?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 120);
   };
 
   const removeSession = async (e: React.MouseEvent, sid: string) => {
@@ -334,11 +400,11 @@ export default function Page() {
   // ---- Chuyển câu hỏi cho cán bộ (nghiệp vụ 3.0 / D3) ----
   const transferToStaff = useCallback(
     async (p: TransferPayload) => {
-      const r = await addHangCho(p);
+      const r = await addHangCho({ ...p, session_id: activeSid || null });
       if (r.ok) void refreshQueue();
       return { ok: r.ok, error: r.error };
     },
-    [refreshQueue],
+    [refreshQueue, activeSid],
   );
 
   const logout = () => {
@@ -648,6 +714,17 @@ export default function Page() {
                 </svg>
                 {navOpen && <span className="truncate">Tri thức & phê duyệt</span>}
               </button>
+              <button
+                onClick={() => { setTagManagerOpen(true); setDrawer(false); }}
+                className="flex h-8 w-full items-center gap-2 overflow-hidden rounded-control px-3 text-left text-sm transition hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3"
+                title="Nội dung theo hashtag"
+              >
+                <svg className="size-4 shrink-0" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
+                  <circle cx="7.5" cy="7.5" r="0.5" fill="currentColor" />
+                </svg>
+                {navOpen && <span className="truncate">Hashtag & nội dung</span>}
+              </button>
             </nav>
           )}
 
@@ -685,22 +762,6 @@ export default function Page() {
               )}
               <button
                 onClick={() => {
-                  setTagManagerOpen(true);
-                  setDrawer(false);
-                }}
-                className="flex h-8 w-full items-center gap-2 overflow-hidden rounded-control px-3 text-left text-sm transition hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3"
-                title="Quản lý định nghĩa hashtag (routing)"
-              >
-                <svg className="size-4 shrink-0" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
-                  <circle cx="7.5" cy="7.5" r="0.5" fill="currentColor" />
-                </svg>
-                {navOpen && (
-                  <span className="truncate">Quản lý hashtag</span>
-                )}
-              </button>
-              <button
-                onClick={() => {
                   setAdminTab("users");
                   setAdminOpen(true);
                   setDrawer(false);
@@ -729,6 +790,17 @@ export default function Page() {
                   <path d="m19 9-5 5-4-4-3 3" />
                 </svg>
                 {navOpen && <span className="truncate">Báo cáo hệ thống</span>}
+              </button>
+              <button
+                onClick={() => { setChunkManagerOpen(true); setDrawer(false); }}
+                className="flex h-8 w-full items-center gap-2 overflow-hidden rounded-control px-3 text-left text-sm transition hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3"
+                title="Xem và xoá chunk sổ tay sinh viên"
+              >
+                <svg aria-hidden className="size-4 shrink-0" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <path d="M14 2v6h6" /><path d="M16 13H8" /><path d="M16 17H8" />
+                </svg>
+                {navOpen && <span className="truncate">Chunks sổ tay</span>}
               </button>
             </nav>
           )}
@@ -818,7 +890,7 @@ export default function Page() {
           </div>
 
           <div className="ml-auto shrink-0">
-            <NotificationBell />
+            <NotificationBell onOpenNotification={openNotification} />
           </div>
           <span
             className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
@@ -861,16 +933,27 @@ export default function Page() {
             {items.length === 0 && <EmptyState onPick={send} busy={busy} ready={corpusReady} />}
 
             <div className="space-y-4">
-              {items.map((m) => (
-                <ChatMessage
-                  key={m.id}
-                  item={m}
-                  pickingDisabled={busy}
-                  onPickTag={(tag, question) => send(question, tag)}
-                  admin={isAdmin}
-                  onTransfer={transferToStaff}
-                />
-              ))}
+              {items.map((m, idx) => {
+                const answerId = m.done?.answer_id ?? m.meta?.answer_id ?? "";
+                const highlighted = !!highlightAnswerId && answerId === highlightAnswerId;
+                return (
+                  <div
+                    key={`${m.id}-${idx}`}
+                    data-answer-id={answerId}
+                    data-question={m.question ?? ""}
+                    className={highlighted ? "rounded-md ring-2 ring-brand/40 ring-offset-2 ring-offset-background" : ""}
+                  >
+                    <ChatMessage
+                      item={m}
+                      pickingDisabled={busy}
+                      onPickTag={(tag, question) => send(question, tag)}
+                      admin={isAdmin}
+                      onTransfer={transferToStaff}
+                      departments={departments}
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -913,16 +996,23 @@ export default function Page() {
         {isAdmin && <FeedbackStats />}
       </main>
 
-      {/* ============ TAG MANAGER (admin) ============ */}
-      {tagManagerOpen && isAdmin && (
-        <TagManager onClose={() => setTagManagerOpen(false)} />
+      {/* ============ TAG MANAGER / HASHTAG CONTENT ============ */}
+      {tagManagerOpen && isStaff && (
+        <TagManager onClose={() => setTagManagerOpen(false)} canManageDef={isAdmin} />
+      )}
+
+      {/* ============ CHUNK MANAGER (admin) ============ */}
+      {chunkManagerOpen && isAdmin && (
+        <ChunkManager onClose={() => setChunkManagerOpen(false)} />
       )}
 
       {/* ============ HÀNG CHỜ CÁN BỘ (nghiệp vụ 3.0 / D3) ============ */}
       {queueOpen && isStaff && (
         <HangChoPanel
+          focusId={queueFocusId}
           onClose={() => {
             setQueueOpen(false);
+            setQueueFocusId(null);
             void refreshQueue();
             void refreshHistory();
           }}
@@ -942,7 +1032,7 @@ export default function Page() {
 
       {/* ============ QUẢN TRỊ HỆ THỐNG (Admin) ============ */}
       {adminOpen && isAdmin && (
-        <AdminPanel initialTab={adminTab} onClose={() => setAdminOpen(false)} />
+        <AdminPanel initialTab={adminTab} onClose={() => { setAdminOpen(false); void refreshDepartments(); }} />
       )}
     </div>
   );
